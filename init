@@ -1,0 +1,2199 @@
+#! /bin/bash
+
+# lemma - repository and content tooling for the omni framework.
+#
+# This file is the omni tool entrypoint. Install it with:
+#
+#     omni tools use -u https://github.com/lemmagrp/cli.git lemma
+#
+# or, from a local checkout:
+#
+#     omni tools use -p /path/to/cli lemma
+
+_lemma_source="${BASH_SOURCE[0]}"
+case "$_lemma_source" in
+    */*) _lemma_source_dir="${_lemma_source%/*}" ;;
+    *)   _lemma_source_dir="." ;;
+esac
+_lemma_source_file="${_lemma_source##*/}"
+# Use builtins: interactive shells may alias/override `cd` and `pwd`
+# (omni does this), which breaks the usual `cd "$(dirname ...)" && pwd`.
+LEMMA_INIT_PATH="$(builtin cd -- "$_lemma_source_dir" >/dev/null 2>&1 && builtin pwd -P)/$_lemma_source_file"
+unset _lemma_source _lemma_source_dir _lemma_source_file
+
+# Do not bake user aliases (omni aliases cd, rm, mv, cp, ln, ...) into the
+# functions defined below. Aliases are expanded when this file is parsed.
+_lemma_restore_aliases=0
+if shopt -q expand_aliases; then
+    shopt -u expand_aliases
+    _lemma_restore_aliases=1
+fi
+
+__lemma__() {
+    _lemma_find_root() {
+        local start="${LEMMA_PROJECT:-$PWD}" dir cur
+        dir="$(builtin cd -- "$start" >/dev/null 2>&1 && builtin pwd -P)" || dir="$PWD"
+
+        cur="$dir"
+        while :; do
+            if [[ -f "$cur/.lemma" ]] \
+                || [[ -d "$cur/content" && -d "$cur/src" ]] \
+                || [[ -d "$cur/.omni/tools/wiki" ]]; then
+                printf '%s\n' "$cur"
+                return 0
+            fi
+            [[ "$cur" == "/" ]] && break
+            cur="$(dirname -- "$cur")"
+        done
+        printf '%s\n' "$dir"
+    }
+
+    _lemma_configure() {
+        LEMMA_ROOT="$(_lemma_find_root)"
+        LEMMA_ENV="${LEMMA_ENV:-lemma}"
+        LEMMA_WIKI="${LEMMA_WIKI:-lemma}"
+        LEMMA_WIKI_DOMAIN="${WIKI_DOMAIN:-lemmagrp.com}"
+        LEMMA_MGC_BUCKET="${MGC_BUCKET:-lemma}"
+        LEMMA_MGC_DEST_DIR="${MGC_DEST_DIR:-lemmagrp.com}"
+        LEMMA_MGC_REGION="${MGC_REGION:-br-se1}"
+
+        LEMMA_OMNI_DIR="$LEMMA_ROOT/.omni"
+        LEMMA_OMNI="$LEMMA_OMNI_DIR/omni"
+        LEMMA_WIKI_TOOL="$LEMMA_OMNI_DIR/tools/wiki"
+        LEMMA_OMNIRC="$LEMMA_OMNI_DIR/omnirc"
+        LEMMA_SRC_DIR="$LEMMA_ROOT/content"
+        LEMMA_DIST_DIR="$LEMMA_ROOT/dist"
+        LEMMA_TEMPLATE_DIR="$LEMMA_ROOT/src/templates"
+        LEMMA_STATIC_DIR="$LEMMA_ROOT/src/static"
+        LEMMA_ASSETS_DIR="$LEMMA_ROOT/src/assets"
+        LEMMA_CACHE_DIR="$LEMMA_ROOT/.cache"
+        LEMMA_CACHE_SYNC_FILE="$LEMMA_CACHE_DIR/sync_cache"
+        LEMMA_WATCH_DIR="$LEMMA_ROOT/.watch"
+        LEMMA_WATCH_CACHE_DIR="$LEMMA_CACHE_DIR/watch"
+        LEMMA_MGC_ENDPOINT="https://$LEMMA_MGC_REGION.magaluobjects.com"
+    }
+    _lemma_configure
+
+_lemma_usage() {
+    cat <<'EOF'
+Usage: lemma <command> [options]
+
+Repository:
+  install                    Install omni and the wiki tool in .omni
+  reinstall                  Remove .omni and install everything again
+  uninstall                  Remove .omni and the .bashrc loader
+  build                      Build the wiki into dist/
+  rebuild                    Remove dist/ and build from scratch
+  serve [-w|--watch]         Serve the built site; with -w, watch and rebuild
+        [-p|--port <port>]   Port to listen on (default: 8080)
+        [-o|--open]          Open the site in the browser
+        [--no-open]          Do not open the browser
+        [-j|--jobs <n>]      Number of build jobs (watch mode)
+  publish                    Upload dist/ to object storage
+  sync                       Publish and delete removed remote files
+
+Content:
+  check <mode> [path] [--max <n>]   Check links, code, diagram, index or syntax
+  fix <mode> [path] [--max <n>]     Fix links, code, diagram, index or syntax
+  move <up|down> <step> ...         Rename numbered wiki files
+  help [command]                    Show this help
+
+Check/fix modes: links, code, diagram, index, syntax, all
+EOF
+}
+
+_lemma_usage_move() {
+    printf 'Usage: lemma move <up|down> <step> [-f|--from <y>] [-t|--to <z>] | [<file>]\n' >&2
+}
+
+_lemma_move() {
+    if (( $# < 2 )); then
+        _lemma_usage_move
+        return 1
+    fi
+
+    local dir="$1"
+    local step="$2"
+    shift 2
+
+    if [[ "$dir" != "up" && "$dir" != "down" ]]; then
+        echo "Error: First argument after 'move' must be 'up' or 'down'."
+        return 1
+    fi
+
+    if ! [[ "$step" =~ ^[0-9]+$ ]]; then
+        echo "Error: Second argument (<step>) must be a positive integer."
+        return 1
+    fi
+
+    local from=""
+    local to=""
+    local single_file=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--from)
+                from=$((10#$2))
+                shift 2
+                ;;
+            -t|--to)
+                to=$((10#$2))
+                shift 2
+                ;;
+            *)
+                single_file="$1"
+                shift
+                ;;
+        esac
+    done
+
+    _lemma_mv() {
+        local f="$1"
+        if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
+            local num_str="${BASH_REMATCH[1]}"
+            local rest="${BASH_REMATCH[2]}"
+            local pad_len=${#num_str}
+            local num=$((10#$num_str))
+            local new_num
+
+            if [[ "$dir" == "up" ]]; then
+                new_num=$((num + step))
+            else
+                new_num=$((num - step))
+                if (( new_num < 0 )); then
+                    echo "Warning: Skipping '$f' (resulting number $new_num would be negative)."
+                    return 1
+                fi
+            fi
+
+            local new_name
+            new_name=$(printf "%0*d.%s" "$pad_len" "$new_num" "$rest")
+
+            if [[ "$f" != "$new_name" ]]; then
+                if [[ -e "$new_name" ]]; then
+                    echo "Error: Target '$new_name' already exists! Aborting move for '$f'."
+                    return 1
+                fi
+                mv -v -- "$f" "$new_name"
+            fi
+        else
+            echo "Error: '$f' does not match the '<number>.<name>' pattern."
+            return 1
+        fi
+    }
+
+    if [[ -n "$single_file" ]]; then
+        if [[ ! -e "$single_file" ]]; then
+            echo "Error: File '$single_file' not found."
+            return 1
+        fi
+        _lemma_mv "$single_file"
+        return $?
+    fi
+
+    local files=()
+    local min=""
+    local max=""
+
+    shopt -s nullglob
+    for f in [0-9]*.*; do
+        if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
+            local num=$((10#${BASH_REMATCH[1]}))
+            files+=("$f")
+            if [[ -z "$min" ]] || (( num < min )); then min=$num; fi
+            if [[ -z "$max" ]] || (( num > max )); then max=$num; fi
+        fi
+    done
+    shopt -u nullglob
+
+    if [[ ${#files[@]} -eq 0 ]]; then
+        echo "No matching numbered files found in the current directory."
+        return 0
+    fi
+
+    [[ -z "$from" ]] && from=$min
+    [[ -z "$to" ]] && to=$max
+
+    if (( from > to )); then
+        echo "Error: --from ($from) cannot be greater than --to ($to)."
+        return 1
+    fi
+
+    local target_files=()
+    for f in "${files[@]}"; do
+        if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
+            local num=$((10#${BASH_REMATCH[1]}))
+            if (( num >= from && num <= to )); then
+                target_files+=("$f")
+            fi
+        fi
+    done
+
+    if [[ ${#target_files[@]} -eq 0 ]]; then
+        echo "No files found in range $from to $to."
+        return 0
+    fi
+
+    local sorted_files=()
+    if [[ "$dir" == "up" ]]; then
+        IFS=$'\n' sorted_files=($(printf "%s\n" "${target_files[@]}" | sort -t. -k1,1nr))
+    else
+        IFS=$'\n' sorted_files=($(printf "%s\n" "${target_files[@]}" | sort -t. -k1,1n))
+    fi
+    unset IFS
+
+    for f in "${sorted_files[@]}"; do
+        _lemma_mv "$f"
+    done
+}
+
+_lemma_check() {
+    local mode="$1"
+    shift 2>/dev/null || {
+        echo "Usage: lemma check <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+        return 1
+    }
+
+    case "$mode" in
+        links|code|diagram|index|syntax|all) ;;
+        *)
+            echo "Error: Unknown check subcommand '$mode'. Expected: links, code, diagram, index, syntax, or all."
+            echo "Usage: lemma check <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+            return 1
+            ;;
+    esac
+
+    local target_path=""
+    local max_len=30
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --max)
+                if [[ -z "${2:-}" ]] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+                    echo "Error: --max requires a non-negative integer."
+                    return 1
+                fi
+                max_len="$2"
+                shift 2
+                ;;
+            *)
+                if [[ -z "$target_path" ]]; then
+                    target_path="$1"
+                else
+                    echo "Error: Unexpected argument '$1'."
+                    return 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [[ -z "$target_path" ]] && target_path="."
+
+    if [[ ! -e "$target_path" ]]; then
+        echo "Error: Path '$target_path' not found."
+        return 1
+    fi
+
+    python3 - "$mode" "$target_path" "$max_len" << 'EOF'
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+def main() -> None:
+    mode = sys.argv[1]
+    target = Path(sys.argv[2]).resolve()
+    max_len = int(sys.argv[3])
+
+    is_single_file = target.is_file()
+    check_root = target.parent if is_single_file else target
+
+    def find_content_root(p: Path) -> Path | None:
+        cur = p if p.is_dir() else p.parent
+        if (cur / "content").is_dir():
+            return (cur / "content").resolve()
+        for anc in [cur] + list(cur.parents):
+            if anc.name == "content":
+                return anc
+        return None
+
+    def find_defs_root(p: Path) -> Path | None:
+        cur = p if p.is_dir() else p.parent
+        if (cur / "content" / "defs").is_dir():
+            return (cur / "content" / "defs").resolve()
+        if (cur / "defs").is_dir():
+            return (cur / "defs").resolve()
+        for anc in [cur] + list(cur.parents):
+            if anc.name == "defs":
+                return anc
+        return None
+
+    def find_catalog_root(p: Path) -> Path:
+        d = find_defs_root(p)
+        if d:
+            return d
+        c = find_content_root(p)
+        if c:
+            return c
+        return p if p.is_dir() else p.parent
+
+    def iter_target_wikis(p: Path):
+        if p.is_file():
+            return [p] if p.suffix == ".wiki" else []
+        return sorted(p.rglob("*.wiki"))
+
+    def strip_accents(s: str) -> str:
+        nfkd = unicodedata.normalize("NFKD", s)
+        return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+    def clean_num_prefix(name: str) -> str:
+        return re.sub(r"^\d+\.", "", name)
+
+    def norm_ctx(ctx: str) -> str:
+        s = strip_accents(ctx.strip())
+        return "/".join(re.sub(r"\s+", "-", part.strip()) for part in s.split("/"))
+
+    def norm_slug(term: str) -> str:
+        s = strip_accents(term.strip())
+        s = re.sub(r"[(),`']", "", s)
+        s = re.sub(r"\s+", "-", s)
+        s = re.sub(r"-+", "-", s)
+        return s.strip("-")
+
+    def expected_ctx_for_file(wf: Path, defs_root: Path | None) -> str | None:
+        if not defs_root:
+            return None
+        try:
+            rel = wf.relative_to(defs_root)
+        except ValueError:
+            return None
+        if wf.name.lower() == "index.wiki" or "readme" in wf.name.lower():
+            return None
+        parts = [clean_num_prefix(part) for part in rel.parent.parts]
+        stem = clean_num_prefix(wf.stem)
+        parts.append(stem)
+        return norm_ctx("/".join(p for p in parts if p))
+
+    def expected_index_root(sub_dir: Path, content_root: Path | None, defs_root: Path | None) -> str:
+        if content_root and (sub_dir == content_root or content_root in sub_dir.parents):
+            rel = sub_dir.relative_to(content_root).as_posix()
+            return "/" if rel == "." else f"/{rel}"
+        if defs_root and (sub_dir == defs_root or defs_root in sub_dir.parents):
+            rel = sub_dir.relative_to(defs_root).as_posix()
+            return "/defs" if rel == "." else f"/defs/{rel}"
+        rel = sub_dir.relative_to(check_root).as_posix()
+        return "/" if rel == "." else f"/{rel}"
+
+    def rel_display(p: Path) -> Path:
+        if is_single_file and p == target:
+            return Path(p.name)
+        try:
+            return p.relative_to(check_root)
+        except ValueError:
+            return p
+
+    def is_skipped_doc(wf: Path) -> bool:
+        if is_single_file:
+            return False
+        name = wf.name.lower()
+        return name == "index.wiki" or "readme" in name
+
+    def split_top_level_clauses(expr: str) -> list[str]:
+        parts, buf, depth = [], [], 0
+        for ch in expr:
+            if ch in "([{":
+                depth += 1
+                buf.append(ch)
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch in ",;" and depth == 0:
+                clause = "".join(buf).strip()
+                if clause:
+                    parts.append(clause)
+                buf = []
+            else:
+                buf.append(ch)
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    DEF_BLOCK_RE = re.compile(r"\{\{\s*block\.def\s*\}\}.*?\n\{\{\s*block\.end\s*\}\}", re.DOTALL)
+    GLOBALS_BLOCK_RE = re.compile(r"\{\{\s*block\.globals\s*\}\}.*?\n\{\{\s*block\.end\s*\}\}", re.DOTALL)
+    DIAG_OPEN_RE = re.compile(r"^(?:::\s*)*\{\{\s*block\.diagram\s*\}\}\s*$", re.MULTILINE)
+    DIAG_END_RE = re.compile(r"^(?:::\s*)*\{\{\s*block\.end\s*\}\}\s*$", re.MULTILINE)
+    DIAG_NODE_RE = re.compile(r"^(?:::\s*)+node:\s*([A-Za-z0-9_-]+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)(.*)$", re.MULTILINE)
+    DIAG_ARROW_RE = re.compile(r"^(?:::\s*)+arrow:\s*([A-Za-z0-9_-]+)\s*,\s*([A-Za-z0-9_-]+)\s*,\s*([A-Za-z0-9_-]+)(.*)$", re.MULTILINE)
+    REF_RE = re.compile(r"\{\{(def|diagram):([^:}]+):([^}]+)\}\}")
+    INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+    BLOCK_TAG_RE = re.compile(r"^((?:::\s*)*)\{\{\s*block\.([A-Za-z0-9_-]+)\s*\}\}\s*$")
+    BAD_LIST_BLOCK_RE = re.compile(r"^(?:::\s*)*(?:\d+\.|-|\*)\s*\{\{\s*block\.([A-Za-z0-9_-]+)\s*\}\}\s*$")
+
+    broken_refs = []
+    index_issues = []
+    syntax_issues = []
+    long_inline_exprs = []
+    diagram_issues = []
+    diagram_candidates = []
+
+    content_root = find_content_root(target)
+    defs_root = find_defs_root(target)
+    target_wikis = iter_target_wikis(target)
+
+    print(f"Check mode: {mode} | Target: {target}")
+
+    if mode in ("links", "all"):
+        defs_set = set()
+        diags_set = set()
+        catalog_dir = find_catalog_root(target) if is_single_file else check_root
+
+        for wf in sorted(catalog_dir.rglob("*.wiki")):
+            txt = wf.read_text(encoding="utf-8", errors="replace")
+            for m in DEF_BLOCK_RE.finditer(txt):
+                b = m.group(0)
+                mc = re.search(r"^::\s*__context__:\s*(.+?)\s*$", b, re.MULTILINE)
+                mt = re.search(r"^::\s*term:\s*(.+?)\s*$", b, re.MULTILINE)
+                if mc and mt:
+                    defs_set.add((norm_ctx(mc.group(1)), norm_slug(mt.group(1))))
+            for dm in DIAG_OPEN_RE.finditer(txt):
+                start_pos = dm.start()
+                em = DIAG_END_RE.search(txt, dm.end())
+                if em:
+                    dblock = txt[start_pos:em.end()]
+                    mc = re.search(r"^(?:::\s*)+__context__:\s*(.+?)\s*$", dblock, re.MULTILINE)
+                    mi = re.search(r"^(?:::\s*)+__id__:\s*(.+?)\s*$", dblock, re.MULTILINE)
+                    if mc and mi:
+                        diags_set.add((norm_ctx(mc.group(1)), norm_slug(mi.group(1))))
+
+        for wf in target_wikis:
+            rel = rel_display(wf)
+            for lno, line in enumerate(wf.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+                for m in REF_RE.finditer(line):
+                    kind, tgt, _ = m.group(1), m.group(2), m.group(3)
+                    if "." not in tgt:
+                        broken_refs.append((rel, lno, kind, tgt))
+                        continue
+                    c, s = tgt.split(".", 1)
+                    key = (norm_ctx(c), norm_slug(s))
+                    if kind == "def" and key not in defs_set:
+                        broken_refs.append((rel, lno, kind, tgt))
+                    elif kind == "diagram" and key not in diags_set:
+                        broken_refs.append((rel, lno, kind, tgt))
+
+        print(f"Broken references: {len(broken_refs)}")
+        for rel, lno, kind, tgt in broken_refs:
+            print(f"  [ref]    {rel}:{lno} -> {{{{{kind}:{tgt}:...}}}}")
+
+    if mode in ("index", "all"):
+        dirs_to_scan = []
+        if is_single_file:
+            if target.name == "index.wiki":
+                dirs_to_scan = [target.parent]
+        else:
+            dirs_to_scan = [check_root] + sorted(p for p in check_root.rglob("*") if p.is_dir())
+
+        for sub in dirs_to_scan:
+            has_content = any(
+                x.is_file() and x.suffix == ".wiki" and x.name != "index.wiki"
+                for x in sub.iterdir()
+            ) or any(x.is_dir() for x in sub.iterdir())
+            if not has_content:
+                continue
+
+            idx_file = sub / "index.wiki"
+            disp = rel_display(idx_file)
+            if not idx_file.exists():
+                index_issues.append((disp, 0, "missing index.wiki"))
+                continue
+
+            idx_txt = idx_file.read_text(encoding="utf-8", errors="replace")
+            if not GLOBALS_BLOCK_RE.search(idx_txt):
+                index_issues.append((disp, 1, "missing {{ block.globals }}"))
+
+            in_defs = defs_root is not None and (sub == defs_root or defs_root in sub.parents)
+            exp_root = expected_index_root(sub, content_root, defs_root)
+
+            count_matches = list(re.finditer(r"\{\{\s*count\.block\.def\s+root=([^\s}]+)\s*\}\}", idx_txt))
+            list_matches = list(re.finditer(r"\{\{\s*list\.block\.def\s+root=([^\s}]+)\s*\}\}", idx_txt))
+
+            if in_defs:
+                if not count_matches:
+                    index_issues.append((disp, 1, f"missing count.block.def (expected root={exp_root})"))
+                if not list_matches:
+                    index_issues.append((disp, 1, f"missing list.block.def (expected root={exp_root})"))
+
+            for m in count_matches + list_matches:
+                lno = idx_txt[: m.start()].count("\n") + 1
+                actual_root = m.group(1).strip()
+                if actual_root != exp_root:
+                    index_issues.append((disp, lno, f"stale root='{actual_root}' (expected '{exp_root}')"))
+
+        print(f"Index issues: {len(index_issues)}")
+        for disp, lno, msg in index_issues:
+            loc = f"{disp}:{lno}" if lno > 0 else f"{disp}"
+            print(f"  [index]  {loc} -> {msg}")
+
+    if mode in ("syntax", "all"):
+        seen_defs = {}
+
+        for wf in target_wikis:
+            rel = rel_display(wf)
+            raw = wf.read_text(encoding="utf-8", errors="replace")
+            lines = raw.splitlines()
+
+            stack = []
+            for lno, line in enumerate(lines, start=1):
+                bad_m = BAD_LIST_BLOCK_RE.match(line)
+                if bad_m:
+                    syntax_issues.append(
+                        (rel, lno, f"invalid list marker before {{{{ block.{bad_m.group(1)} }}}} (use ':: ' without '1.' or '-')")
+                    )
+                    continue
+                bm = BLOCK_TAG_RE.match(line)
+                if not bm:
+                    continue
+                indent_raw, btype = bm.group(1), bm.group(2)
+                indent_norm = re.sub(r"\s+", "", indent_raw)
+                if btype == "end":
+                    if not stack:
+                        syntax_issues.append((rel, lno, "unmatched {{ block.end }}"))
+                    else:
+                        open_type, open_indent, open_lno = stack.pop()
+                        if open_indent != indent_norm:
+                            syntax_issues.append(
+                                (rel, lno, f"indentation mismatch on {{ block.end }} for block.{open_type} opened at line {open_lno}")
+                            )
+                else:
+                    stack.append((btype, indent_norm, lno))
+
+            for open_type, _, open_lno in stack:
+                syntax_issues.append((rel, open_lno, f"unclosed {{{{ block.{open_type} }}}}"))
+
+            num_m = re.match(r"^(\d+)\.", wf.name)
+            gm = GLOBALS_BLOCK_RE.search(raw)
+            if wf.name == "index.wiki" and gm:
+                wm = re.search(r"^::\s*weight:\s*(\S+)\s*$", gm.group(0), re.MULTILINE)
+                if not wm:
+                    g_lno = raw[: gm.start()].count("\n") + 1
+                    syntax_issues.append((rel, g_lno, "missing :: weight: 000 in index.wiki block.globals"))
+                elif wm.group(1) != "000":
+                    w_lno = raw[: gm.start() + wm.start()].count("\n") + 1
+                    syntax_issues.append((rel, w_lno, f"index.wiki weight is '{wm.group(1)}' (expected '000')"))
+            elif num_m and gm:
+                expected_w = num_m.group(1)
+                wm = re.search(r"^::\s*weight:\s*(\S+)\s*$", gm.group(0), re.MULTILINE)
+                if wm and wm.group(1) != expected_w:
+                    w_lno = raw[: gm.start() + wm.start()].count("\n") + 1
+                    syntax_issues.append((rel, w_lno, f"weight '{wm.group(1)}' does not match filename prefix '{expected_w}'"))
+
+            exp_ctx = expected_ctx_for_file(wf, defs_root)
+            for dm in DEF_BLOCK_RE.finditer(raw):
+                bstr = dm.group(0)
+                b_lno = raw[: dm.start()].count("\n") + 1
+                mc = re.search(r"^::\s*__context__:\s*(.+?)\s*$", bstr, re.MULTILINE)
+                mt = re.search(r"^::\s*term:\s*(.+?)\s*$", bstr, re.MULTILINE)
+                mi = re.search(r"^::\s*idea:\s*(.+?)\s*$", bstr, re.MULTILINE)
+
+                if not mc:
+                    syntax_issues.append((rel, b_lno, "block.def missing :: __context__:"))
+                if not mt:
+                    syntax_issues.append((rel, b_lno, "block.def missing :: term:"))
+                if not mi:
+                    syntax_issues.append((rel, b_lno, "block.def missing :: idea:"))
+
+                if mc and exp_ctx:
+                    actual_ctx = norm_ctx(mc.group(1))
+                    if actual_ctx != exp_ctx:
+                        c_lno = raw[: dm.start() + mc.start()].count("\n") + 1
+                        syntax_issues.append((rel, c_lno, f"__context__ '{mc.group(1).strip()}' mismatches file path (expected '{exp_ctx}')"))
+
+                if mc and mt:
+                    key = (norm_ctx(mc.group(1)), norm_slug(mt.group(1)))
+                    if key in seen_defs:
+                        prev_rel, prev_lno = seen_defs[key]
+                        syntax_issues.append((rel, b_lno, f"duplicate definition '{key[0]}.{key[1]}' (first at {prev_rel}:{prev_lno})"))
+                    else:
+                        seen_defs[key] = (rel, b_lno)
+
+        print(f"Syntax issues: {len(syntax_issues)}")
+        for rel, lno, msg in syntax_issues:
+            print(f"  [syntax] {rel}:{lno} -> {msg}")
+
+    if mode in ("code", "all"):
+        for wf in target_wikis:
+            if is_skipped_doc(wf):
+                continue
+            rel = rel_display(wf)
+            raw = wf.read_text(encoding="utf-8", errors="replace")
+            for dm in DEF_BLOCK_RE.finditer(raw):
+                bstr = dm.group(0)
+                b_start_line = raw[: dm.start()].count("\n") + 1
+                b_no_blocks = re.sub(
+                    r"::\s*\{\{\s*block\.(?:code|diagram)\s*\}\}\n.*?\n::\s*\{\{\s*block\.end\s*\}\}",
+                    "",
+                    bstr,
+                    flags=re.DOTALL,
+                )
+                for offset, bline in enumerate(b_no_blocks.splitlines()):
+                    cleaned_line = re.sub(r"\{\{[^}]+\}\}", "", bline)
+                    for cm in INLINE_CODE_RE.finditer(cleaned_line):
+                        expr = cm.group(1)
+                        if len(expr) > max_len:
+                            long_inline_exprs.append((rel, b_start_line + offset, len(expr), expr))
+
+        print(f"Inline expressions > {max_len} chars in definitions: {len(long_inline_exprs)}")
+        for rel, lno, length, expr in long_inline_exprs:
+            print(f"  [inline] {rel}:{lno} (len={length}): `{expr}`")
+
+    if mode in ("diagram", "all"):
+        seen_candidates = set()
+
+        prop_diag_re = re.compile(
+            r"("
+            r"\([^()\n]*<<[^()\n]*\).*?(?:==|\bis\b)"
+            r"|(?:==|\bis\b).*?\([^()\n]*<<[^()\n]*\)"
+            r"|[A-Za-z0-9_\[\]]+\s*\|->\s*\S+"
+            r"|\b(?:prod|coprod|pair|copair|ncurry|nuncurry|curry|uncurry|flatten|unflatten|coflatten|uncoflatten|quot_mor|eval_path)\[[^\]]+\]\s*(?:<<|==|\bis\b)"
+            r")"
+        )
+
+        for wf in target_wikis:
+            if is_skipped_doc(wf):
+                continue
+            rel = rel_display(wf)
+            txt = wf.read_text(encoding="utf-8", errors="replace")
+
+            for dm in DEF_BLOCK_RE.finditer(txt):
+                def_str = dm.group(0)
+                def_start = dm.start()
+                has_diag = ":: {{ block.diagram }}" in def_str
+
+                for d_open in DIAG_OPEN_RE.finditer(def_str):
+                    d_start_abs = def_start + d_open.start()
+                    lno = txt[:d_start_abs].count("\n") + 1
+                    d_end = DIAG_END_RE.search(def_str, d_open.end())
+                    if not d_end:
+                        diagram_issues.append((rel, lno, "missing {{ block.end }}"))
+                        continue
+                    dblock = def_str[d_open.start():d_end.end()]
+                    mc = re.search(r"^(?:::\s*)+__context__:\s*(.+?)\s*$", dblock, re.MULTILINE)
+                    mi = re.search(r"^(?:::\s*)+__id__:\s*(.+?)\s*$", dblock, re.MULTILINE)
+                    mcap = re.search(r"^(?:::\s*)+caption:\s*(.+?)\s*$", dblock, re.MULTILINE)
+
+                    if not mc:
+                        diagram_issues.append((rel, lno, "missing __context__"))
+                    if not mi:
+                        diagram_issues.append((rel, lno, "missing __id__"))
+                    if not mcap:
+                        diagram_issues.append((rel, lno, "missing caption"))
+
+                    nodes = list(DIAG_NODE_RE.finditer(dblock))
+                    node_ids = {nm.group(1) for nm in nodes}
+                    for nm in nodes:
+                        if int(nm.group(2)) < 0 or int(nm.group(3)) < 0:
+                            diagram_issues.append((rel, lno, f"negative coordinate on node '{nm.group(1)}'"))
+                            break
+
+                    for am in DIAG_ARROW_RE.finditer(dblock):
+                        _, src, dst, arest = am.groups()
+                        if src not in node_ids or dst not in node_ids:
+                            diagram_issues.append((rel, lno, f"arrow references unknown node ({src} -> {dst})"))
+                        if "label=" not in arest:
+                            diagram_issues.append((rel, lno, f"arrow ({src} -> {dst}) without label"))
+
+                if has_diag:
+                    continue
+
+                b_no_blocks = re.sub(
+                    r"::\s*\{\{\s*block\.(?:code|diagram)\s*\}\}\n.*?\n::\s*\{\{\s*block\.end\s*\}\}",
+                    "",
+                    def_str,
+                    flags=re.DOTALL,
+                )
+                in_details = False
+                for offset, bline in enumerate(b_no_blocks.splitlines()):
+                    stripped = bline.strip()
+                    if re.match(r"^::\s*details\s*:", stripped):
+                        in_details = True
+                        rest_line = re.sub(r"^::\s*details\s*:\s*", "", stripped)
+                    elif re.match(r"^::\s*[a-zA-Z0-9_-]+\s*:", stripped):
+                        in_details = False
+                        rest_line = ""
+                    else:
+                        rest_line = bline
+
+                    if not in_details:
+                        continue
+
+                    cleaned_line = re.sub(r"\{\{[^}]+\}\}", "", rest_line)
+                    for cm in INLINE_CODE_RE.finditer(cleaned_line):
+                        raw_expr = cm.group(1).strip()
+                        if len(raw_expr) < 10:
+                            continue
+                        for clause in split_top_level_clauses(raw_expr):
+                            cand_expr = clause.rstrip(".")
+                            if len(cand_expr) >= 10 and prop_diag_re.search(cand_expr):
+                                abs_lno = txt[:def_start].count("\n") + 1 + offset
+                                cand_key = (str(rel), abs_lno, cand_expr)
+                                if cand_key not in seen_candidates:
+                                    seen_candidates.add(cand_key)
+                                    diagram_candidates.append((rel, abs_lno, cand_expr))
+
+        print(f"Diagrams needing fixes: {len(diagram_issues)}")
+        for rel, lno, issue in diagram_issues:
+            print(f"  [diag-fix]  {rel}:{lno} -> {issue}")
+
+        print(f"Inline code candidates for a diagram: {len(diagram_candidates)}")
+        for rel, lno, expr in diagram_candidates:
+            print(f"  [diag-cand] {rel}:{lno}: `{expr}`")
+
+    if broken_refs or index_issues or syntax_issues or long_inline_exprs or diagram_issues:
+        sys.exit(1)
+
+main()
+EOF
+}
+
+_lemma_fix_index() {
+    local target_path="$1"
+
+    python3 - "$target_path" << 'EOF'
+import re
+import sys
+from pathlib import Path
+
+def main() -> None:
+    target = Path(sys.argv[1]).resolve()
+    is_single_file = target.is_file()
+    base_dir = target.parent if is_single_file else target
+
+    def find_content_root(p: Path) -> Path | None:
+        cur = p if p.is_dir() else p.parent
+        if (cur / "content").is_dir():
+            return (cur / "content").resolve()
+        for anc in [cur] + list(cur.parents):
+            if anc.name == "content":
+                return anc
+        return None
+
+    def find_defs_root(p: Path) -> Path | None:
+        cur = p if p.is_dir() else p.parent
+        if (cur / "content" / "defs").is_dir():
+            return (cur / "content" / "defs").resolve()
+        if (cur / "defs").is_dir():
+            return (cur / "defs").resolve()
+        for anc in [cur] + list(cur.parents):
+            if anc.name == "defs":
+                return anc
+        return None
+
+    def clean_label(name: str) -> str:
+        s = re.sub(r"^\d+\.", "", name.strip())
+        return s.replace("-", " ").replace("_", " ").strip()
+
+    def expected_index_root(sub_dir: Path, content_root: Path | None, defs_root: Path | None) -> str:
+        if content_root and (sub_dir == content_root or content_root in sub_dir.parents):
+            rel = sub_dir.relative_to(content_root).as_posix()
+            return "/" if rel == "." else f"/{rel}"
+        if defs_root and (sub_dir == defs_root or defs_root in sub_dir.parents):
+            rel = sub_dir.relative_to(defs_root).as_posix()
+            return "/defs" if rel == "." else f"/defs/{rel}"
+        rel = sub_dir.relative_to(base_dir).as_posix()
+        return "/" if rel == "." else f"/{rel}"
+
+    content_root = find_content_root(target)
+    defs_root = find_defs_root(target)
+
+    if is_single_file:
+        dirs_to_fix = [target.parent] if target.name == "index.wiki" else []
+    else:
+        dirs_to_fix = [base_dir] + sorted(p for p in base_dir.rglob("*") if p.is_dir())
+
+    created_count = 0
+    updated_count = 0
+
+    for sub in dirs_to_fix:
+        has_content = any(
+            x.is_file() and x.suffix == ".wiki" and x.name != "index.wiki"
+            for x in sub.iterdir()
+        ) or any(x.is_dir() for x in sub.iterdir())
+        if not has_content:
+            continue
+
+        idx_path = sub / "index.wiki"
+        exp_root = expected_index_root(sub, content_root, defs_root)
+        topic = clean_label(sub.name) or sub.name
+
+        if not idx_path.exists():
+            content = (
+                "{{ block.globals }}\n"
+                ":: title: home\n"
+                ":: weight: 000\n"
+                ":: template: defs\n"
+                "{{ block.end }}\n\n\n"
+                f"Aqui você encontra definições ligadas a _{topic}_.\n\n"
+                "# índice\n\n"
+                f"- __total:__ `{{{{ count.block.def root={exp_root} }}}}`\n\n"
+                f"{{{{ list.block.def root={exp_root} }}}}\n"
+            )
+            idx_path.write_text(content, encoding="utf-8")
+            created_count += 1
+            continue
+
+        raw = idx_path.read_text(encoding="utf-8", errors="replace")
+        updated = raw
+
+        updated = re.sub(
+            r"(\{\{\s*(?:count|list)\.block\.def\s+root=)([^\s}]+)(\s*\}\})",
+            rf"\g<1>{exp_root}\g<3>",
+            updated,
+        )
+
+        if "{{ block.globals }}" not in updated and not re.search(r"\{\{\s*block\.globals\s*\}\}", updated):
+            globals_hdr = (
+                "{{ block.globals }}\n"
+                ":: title: home\n"
+                ":: weight: 000\n"
+                ":: template: defs\n"
+                "{{ block.end }}\n\n\n"
+            )
+            updated = globals_hdr + updated.lstrip("\n")
+
+        def _fix_idx_globals(gm: re.Match) -> str:
+            gtxt = gm.group(0)
+            if re.search(r"^::\s*weight:\s*\S+", gtxt, re.MULTILINE):
+                return re.sub(r"^(::\s*weight:\s*)\S+", r"\g<1>000", gtxt, flags=re.MULTILINE)
+            return re.sub(r"(\n\{\{\s*block\.end\s*\}\})", "\n:: weight: 000\\1", gtxt)
+
+        updated = re.sub(r"\{\{\s*block\.globals\s*\}\}.*?\n\{\{\s*block\.end\s*\}\}", _fix_idx_globals, updated, flags=re.DOTALL)
+
+        if updated != raw:
+            idx_path.write_text(updated, encoding="utf-8")
+            updated_count += 1
+
+    print(f"Index fix: created {created_count} index.wiki file(s), updated {updated_count} index.wiki file(s).")
+
+main()
+EOF
+}
+
+_lemma_fix_syntax() {
+    local target_path="$1"
+
+    python3 - "$target_path" << 'EOF'
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+def main() -> None:
+    target = Path(sys.argv[1]).resolve()
+    is_single_file = target.is_file()
+    wikis = [target] if (is_single_file and target.suffix == ".wiki") else sorted(target.rglob("*.wiki"))
+
+    def find_defs_root(p: Path) -> Path | None:
+        cur = p if p.is_dir() else p.parent
+        if (cur / "content" / "defs").is_dir():
+            return (cur / "content" / "defs").resolve()
+        if (cur / "defs").is_dir():
+            return (cur / "defs").resolve()
+        for anc in [cur] + list(cur.parents):
+            if anc.name == "defs":
+                return anc
+        return None
+
+    def strip_accents(s: str) -> str:
+        nfkd = unicodedata.normalize("NFKD", s)
+        return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+    def clean_num_prefix(name: str) -> str:
+        return re.sub(r"^\d+\.", "", name)
+
+    def norm_ctx(ctx: str) -> str:
+        s = strip_accents(ctx.strip())
+        return "/".join(re.sub(r"\s+", "-", part.strip()) for part in s.split("/"))
+
+    def expected_ctx_for_file(wf: Path, defs_root: Path | None) -> str | None:
+        if not defs_root:
+            return None
+        try:
+            rel = wf.relative_to(defs_root)
+        except ValueError:
+            return None
+        if wf.name.lower() == "index.wiki" or "readme" in wf.name.lower():
+            return None
+        parts = [clean_num_prefix(part) for part in rel.parent.parts]
+        parts.append(clean_num_prefix(wf.stem))
+        return norm_ctx("/".join(p for p in parts if p))
+
+    defs_root = find_defs_root(target)
+    BLOCK_TAG_RE = re.compile(r"^((?:::\s*)*)(?:(?:\d+\.|-|\*)\s*)?\{\{\s*block\.([A-Za-z0-9_-]+)\s*\}\}\s*$")
+    GLOBALS_BLOCK_RE = re.compile(r"\{\{\s*block\.globals\s*\}\}.*?\n\{\{\s*block\.end\s*\}\}", re.DOTALL)
+    DEF_BLOCK_RE = re.compile(r"\{\{\s*block\.def\s*\}\}.*?\n\{\{\s*block\.end\s*\}\}", re.DOTALL)
+
+    modified_files = 0
+    fixes_applied = 0
+
+    for wf in wikis:
+        raw = wf.read_text(encoding="utf-8", errors="replace")
+        lines = [ln.rstrip() for ln in raw.splitlines()]
+
+        stack = []
+        out_lines = []
+        for ln in lines:
+            bm = BLOCK_TAG_RE.match(ln)
+            if bm:
+                indent_raw, btype = bm.group(1), bm.group(2)
+                colons_count = indent_raw.count("::")
+                clean_indent = (":: " * colons_count)
+                if btype == "end":
+                    if stack:
+                        open_type, open_indent = stack.pop()
+                        fixed_ln = f"{open_indent}{{{{ block.end }}}}"
+                        if fixed_ln != ln:
+                            fixes_applied += 1
+                        out_lines.append(fixed_ln)
+                    else:
+                        fixes_applied += 1
+                else:
+                    fixed_ln = f"{clean_indent}{{{{ block.{btype} }}}}"
+                    if fixed_ln != ln:
+                        fixes_applied += 1
+                    stack.append((btype, clean_indent))
+                    out_lines.append(fixed_ln)
+            else:
+                out_lines.append(ln)
+
+        while stack:
+            _, open_indent = stack.pop()
+            out_lines.append(f"{open_indent}{{{{ block.end }}}}")
+            fixes_applied += 1
+
+        updated = "\n".join(out_lines) + "\n"
+
+        num_m = re.match(r"^(\d+)\.", wf.name)
+        if wf.name == "index.wiki":
+            def _sync_idx_weight(gm: re.Match) -> str:
+                nonlocal fixes_applied
+                gtxt = gm.group(0)
+                wm = re.search(r"^::\s*weight:\s*(\S+)\s*$", gtxt, re.MULTILINE)
+                if wm:
+                    if wm.group(1) != "000":
+                        fixes_applied += 1
+                        return re.sub(r"^(::\s*weight:\s*)\S+", r"\g<1>000", gtxt, flags=re.MULTILINE)
+                    return gtxt
+                fixes_applied += 1
+                return re.sub(r"(\n\{\{\s*block\.end\s*\}\})", "\n:: weight: 000\\1", gtxt)
+
+            updated = GLOBALS_BLOCK_RE.sub(_sync_idx_weight, updated)
+        elif num_m:
+            expected_w = num_m.group(1)
+            def _sync_existing_weight(gm: re.Match) -> str:
+                nonlocal fixes_applied
+                gtxt = gm.group(0)
+                wm = re.search(r"^::\s*weight:\s*(\S+)\s*$", gtxt, re.MULTILINE)
+                if wm and wm.group(1) != expected_w:
+                    fixes_applied += 1
+                    return re.sub(r"^(::\s*weight:\s*)\S+", rf"\g<1>{expected_w}", gtxt, flags=re.MULTILINE)
+                return gtxt
+
+            updated = GLOBALS_BLOCK_RE.sub(_sync_existing_weight, updated)
+
+        exp_ctx = expected_ctx_for_file(wf, defs_root)
+        if exp_ctx:
+            def _sync_ctx(dm: re.Match) -> str:
+                nonlocal fixes_applied
+                dtxt = dm.group(0)
+                mc = re.search(r"^::\s*__context__:\s*(.+?)\s*$", dtxt, re.MULTILINE)
+                if mc:
+                    if norm_ctx(mc.group(1)) != exp_ctx:
+                        fixes_applied += 1
+                        dtxt = re.sub(r"^(::\s*__context__:\s*).+?$", rf"\g<1>{exp_ctx}", dtxt, count=1, flags=re.MULTILINE)
+                else:
+                    fixes_applied += 1
+                    dtxt = re.sub(r"^(\{\{\s*block\.def\s*\}\}\n)", rf"\g<1>:: __context__: {exp_ctx}\n", dtxt)
+
+                def _sync_diag_ctx(m_diag: re.Match) -> str:
+                    nonlocal fixes_applied
+                    cur = m_diag.group(2).strip()
+                    if norm_ctx(cur) != exp_ctx:
+                        fixes_applied += 1
+                        return f"{m_diag.group(1)}{exp_ctx}"
+                    return m_diag.group(0)
+
+                dtxt = re.sub(r"^((?:::\s*){2,}__context__:\s*)(.+?)\s*$", _sync_diag_ctx, dtxt, flags=re.MULTILINE)
+                return dtxt
+
+            updated = DEF_BLOCK_RE.sub(_sync_ctx, updated)
+
+        if updated != raw:
+            wf.write_text(updated, encoding="utf-8")
+            modified_files += 1
+
+    print(f"Syntax fix: applied {fixes_applied} structural adjustment(s) across {modified_files} file(s).")
+
+main()
+EOF
+}
+
+_lemma_find_free_models() {
+    local models_raw
+    models_raw=$(opencode models 2>/dev/null || true)
+    [[ -z "$models_raw" ]] && return 0
+
+    python3 - "$models_raw" << 'EOF'
+import re
+import sys
+
+raw = sys.argv[1]
+seen = []
+for line in raw.splitlines():
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+    if not clean:
+        continue
+    for tok in re.findall(r"[A-Za-z0-9._-]+/[A-Za-z0-9._:-]+", clean):
+        low_line = clean.lower()
+        low_tok = tok.lower()
+        if "free" in low_tok or re.search(r"\bfree\b|\(free\)|\$0\b", low_line):
+            if tok not in seen:
+                seen.append(tok)
+
+for m in seen:
+    print(m)
+EOF
+}
+
+_lemma_run_opencode() {
+    local prompt_text="$1"
+
+    if [[ -z "${prompt_text//[:space:]/}" ]]; then
+        echo "Error: Generated prompt is empty."
+        return 1
+    fi
+
+    local candidates=()
+    if [[ -n "${LEMMA_OPENCODE_MODEL:-}" ]]; then
+        candidates+=("$LEMMA_OPENCODE_MODEL")
+    else
+        mapfile -t discovered_free < <(_lemma_find_free_models)
+        if (( ${#discovered_free[@]} > 0 )); then
+            candidates+=("${discovered_free[@]}")
+        fi
+        candidates+=("")
+    fi
+
+    local m rc=1
+    for m in "${candidates[@]}"; do
+        if [[ -n "$m" ]]; then
+            echo "Trying opencode model: $m"
+            opencode run -m "$m" "$prompt_text"
+            rc=$?
+        else
+            echo "Trying default opencode model"
+            opencode run "$prompt_text"
+            rc=$?
+        fi
+
+        if (( rc == 0 )); then
+            return 0
+        fi
+        if (( rc == 130 || rc == 143 )); then
+            echo "Interrupted."
+            return "$rc"
+        fi
+    done
+
+    return "$rc"
+}
+
+_lemma_fix_code() {
+    local target_path="$1"
+    local max_len="$2"
+
+    # Passo 1: Conversao deterministica APENAS para linhas que ja sao uma expressao isolada
+    python3 - "$target_path" "$max_len" << 'EOF'
+import re
+import sys
+from pathlib import Path
+
+def main() -> None:
+    target = Path(sys.argv[1]).resolve()
+    max_len = int(sys.argv[2])
+
+    wikis = [target] if (target.is_file() and target.suffix == ".wiki") else sorted(target.rglob("*.wiki"))
+
+    DEF_BLOCK_RE = re.compile(r"(\{\{\s*block\.def\s*\}\})(.*?)(\n\{\{\s*block\.end\s*\}\})", re.DOTALL)
+    BLOCK_INNER_RE = re.compile(r"::\s*\{\{\s*block\.(?:code|diagram)\s*\}\}\n.*?\n::\s*\{\{\s*block\.end\s*\}\}", re.DOTALL)
+    STANDALONE_LINE_RE = re.compile(r"^::\s+`([^`\n]+)`\.?\s*$")
+
+    modified_files = 0
+    extracted_count = 0
+
+    for wf in wikis:
+        if not target.is_file() and (wf.name.lower() == "index.wiki" or "readme" in wf.name.lower()):
+            continue
+        raw = wf.read_text(encoding="utf-8", errors="replace")
+        changed = False
+
+        def fix_def_block(m: re.Match) -> str:
+            nonlocal changed, extracted_count
+            open_tag, body, close_tag = m.group(1), m.group(2), m.group(3)
+
+            protected = []
+            def _prot(pm: re.Match) -> str:
+                protected.append(pm.group(0))
+                return f"__LEMMA_PROT_{len(protected) - 1}__"
+
+            work_body = BLOCK_INNER_RE.sub(_prot, body)
+            new_lines = []
+
+            for line in work_body.splitlines():
+                sm = STANDALONE_LINE_RE.match(line)
+                if sm and len(sm.group(1)) > max_len:
+                    expr = sm.group(1)
+                    new_lines.append(f":: {{{{ block.code }}}}\n:: {expr}\n:: {{{{ block.end }}}}")
+                    extracted_count += 1
+                    changed = True
+                else:
+                    new_lines.append(line)
+
+            rebuilt_body = "\n".join(new_lines)
+            for idx_p, pval in enumerate(protected):
+                rebuilt_body = rebuilt_body.replace(f"__LEMMA_PROT_{idx_p}__", pval)
+
+            return open_tag + rebuilt_body + close_tag
+
+        updated = DEF_BLOCK_RE.sub(fix_def_block, raw)
+        if changed and updated != raw:
+            wf.write_text(updated, encoding="utf-8")
+            modified_files += 1
+
+    if extracted_count:
+        print(f"Deterministic code fix: converted {extracted_count} standalone expression(s) > {max_len} chars in {modified_files} file(s).")
+
+main()
+EOF
+
+    # Passo 2: Reescrita gramatical limpa via opencode para expressoes no meio de frases
+    local check_out_file check_out rc_check=0
+    check_out_file=$(mktemp)
+
+    _lemma_check code "$target_path" --max "$max_len" >"$check_out_file" 2>&1 || rc_check=$?
+    check_out=$(cat "$check_out_file")
+    echo "$check_out"
+
+    if (( rc_check == 0 )); then
+        rm -f "$check_out_file"
+        return 0
+    fi
+
+    if ! command -v opencode >/dev/null 2>&1; then
+        rm -f "$check_out_file"
+        echo "Error: 'opencode' not found in PATH to rewrite mid-sentence inline code."
+        return 1
+    fi
+
+    local prompt_file
+    prompt_file=$(mktemp)
+
+    python3 - "$target_path" "$max_len" "$check_out_file" "$prompt_file" << 'EOF'
+import sys
+from pathlib import Path
+
+def main() -> None:
+    target = Path(sys.argv[1]).resolve()
+    max_len = int(sys.argv[2])
+    check_out = Path(sys.argv[3]).read_text(encoding="utf-8", errors="replace").strip()
+    prompt_path = Path(sys.argv[4])
+
+    check_lines = check_out.splitlines()
+    if len(check_lines) > 120:
+        check_excerpt = "\n".join(check_lines[:120]) + f"\n... ({len(check_lines) - 120} more lines)"
+    else:
+        check_excerpt = check_out
+
+    prompt = f"""Edit the .wiki file(s) at '{target}' to eliminate inline backticked expressions longer than {max_len} characters reported below.
+
+STRICT PORTUGUESE & SYNTAX RULES:
+1. FORBIDDEN PHRASES: NEVER use meta-references like "a expressão abaixo", "na expressão abaixo", "em a expressão abaixo", "conforme abaixo", "a seguir", or "acima". Never do blind find-and-replace inside prepositions ("em `X`" -> NEVER "em a ...").
+2. NEVER strip backticks around mathematical expressions while leaving raw symbols in prose.
+3. NEVER put list numbers or bullets on block tags (WRONG: `:: 1. {{{{ block.code }}}}`; RIGHT: `:: {{{{ block.code }}}}` ... `:: {{{{ block.end }}}}`).
+4. PREFERRED STRATEGY A (Decompose inline in natural Portuguese prose):
+   Break a long inline formula into smaller backticked pieces (each <= {max_len} chars) connected by fluent mathematical Portuguese, or introduce an auxiliary symbol.
+   - BAD (too long): `Quando \`LBound[R](Union(Unit[p], Unit[q])) == Empty\`, diz-se que \`p\` e \`q\` são incompatíveis.`
+   - GOOD: `Quando \`S := Union(Unit[p], Unit[q])\` satisfaz \`LBound[R](S) == Empty\`, diz-se que \`p\` e \`q\` são incompatíveis.`
+   - BAD (too long): `pertence a \`Sub(set(Prod(Union(coll(Name_P[b]), b in coll(Seg[O](a))), coll(A))))\`.`
+   - GOOD: `pertence a \`Sub(set(Prod(U, coll(A))))\`, onde \`U := Union(coll(Name_P[b]), b in coll(Seg[O](a)))\` (if still > {max_len}, put the definition of \`U\` in a \`block.code\` at the end of the sentence).`
+5. STRATEGY B (Use `block.code` at the end of a complete clause):
+   End the Portuguese clause naturally with a colon using formal mathematical transitions (`..., valendo:`, `..., isto é:`, `..., dada por:`, `..., satisfazendo:`), then place `:: {{{{ block.code }}}}` on the very next line:
+   :: 1. Dois elementos `p` e `q` são incompatíveis quando a subcoleção das cotas inferiores comuns é vazia, isto é:
+   :: {{{{ block.code }}}}
+   :: LBound[R](Union(Unit[p], Unit[q])) == Empty
+   :: {{{{ block.end }}}}
+6. Read the entire modified sentence from start to finish to verify flawless Portuguese grammar, preposition contractions (`na`, `da`, `pela`), and preservation of all `{{{{def:...}}}}` links.
+7. Do NOT run `lemma` commands; inspect and edit the target .wiki file(s) directly.
+
+Diagnostic from `lemma check code --max {max_len}`:
+{check_excerpt}
+"""
+    prompt_path.write_text(prompt, encoding="utf-8")
+
+main()
+EOF
+
+    rm -f "$check_out_file"
+
+    local prompt_text
+    prompt_text=$(cat "$prompt_file")
+    rm -f "$prompt_file"
+
+    _lemma_run_opencode "$prompt_text"
+    return $?
+}
+
+_lemma_fix_links() {
+    local target_path="$1"
+    local check_out_file check_out rc_check=0
+    check_out_file=$(mktemp)
+
+    _lemma_check links "$target_path" >"$check_out_file" 2>&1 || rc_check=$?
+    check_out=$(cat "$check_out_file")
+    echo "$check_out"
+
+    if (( rc_check == 0 )); then
+        rm -f "$check_out_file"
+        return 0
+    fi
+
+    if ! command -v opencode >/dev/null 2>&1; then
+        rm -f "$check_out_file"
+        echo "Error: 'opencode' not found in PATH to infer link fixes."
+        return 1
+    fi
+
+    local prompt_file
+    prompt_file=$(mktemp)
+
+    python3 - "$target_path" "$check_out_file" "$prompt_file" << 'EOF'
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+def main() -> None:
+    target = Path(sys.argv[1]).resolve()
+    check_out = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()
+    prompt_path = Path(sys.argv[3])
+
+    def find_catalog_root(p: Path) -> Path:
+        cur = p if p.is_dir() else p.parent
+        for anc in [cur] + list(cur.parents):
+            if anc.name == "defs" or (anc / "defs").is_dir():
+                return (anc / "defs").resolve() if (anc / "defs").is_dir() else anc
+            if anc.name == "content":
+                return anc
+        return cur
+
+    def strip_accents(s: str) -> str:
+        nfkd = unicodedata.normalize("NFKD", s)
+        return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+    def norm_ctx(ctx: str) -> str:
+        s = strip_accents(ctx.strip())
+        return "/".join(re.sub(r"\s+", "-", part.strip()) for part in s.split("/"))
+
+    def norm_slug(term: str) -> str:
+        s = strip_accents(term.strip())
+        s = re.sub(r"[(),`']", "", s)
+        s = re.sub(r"\s+", "-", s)
+        s = re.sub(r"-+", "-", s)
+        return s.strip("-")
+
+    cat_dir = find_catalog_root(target)
+    DEF_RE = re.compile(r"\{\{\s*block\.def\s*\}\}.*?\n\{\{\s*block\.end\s*\}\}", re.DOTALL)
+    ctx_terms = {}
+
+    for wf in sorted(cat_dir.rglob("*.wiki")):
+        for m in DEF_RE.finditer(wf.read_text(encoding="utf-8", errors="replace")):
+            b = m.group(0)
+            mc = re.search(r"^::\s*__context__:\s*(.+?)\s*$", b, re.MULTILINE)
+            mt = re.search(r"^::\s*term:\s*(.+?)\s*$", b, re.MULTILINE)
+            if mc and mt:
+                ctx_terms.setdefault(norm_ctx(mc.group(1)), []).append(norm_slug(mt.group(1)))
+
+    ctx_lines = [
+        f"- {c}: {', '.join(sorted(set(s))[:25])}"
+        for c, s in sorted(ctx_terms.items())[:80]
+    ]
+    ctx_summary = "\n".join(ctx_lines) if ctx_lines else "(none)"
+
+    check_lines = check_out.splitlines()
+    if len(check_lines) > 120:
+        check_excerpt = "\n".join(check_lines[:120]) + f"\n... ({len(check_lines) - 120} more lines)"
+    else:
+        check_excerpt = check_out
+
+    prompt = f"""Edit the .wiki file(s) at '{target}' to fix the broken {{{{def:...}}}} and {{{{diagram:...}}}} references listed below.
+Do NOT run `lemma` commands; inspect and edit the target .wiki file(s) directly.
+Preserve labels (:label), file formatting, and existing definitions. Infer the closest valid definition or diagram target when a reference is broken or moved.
+
+Broken references report:
+{check_excerpt}
+
+Available contexts and slugs in repository ({cat_dir}):
+{ctx_summary}
+"""
+    prompt_path.write_text(prompt, encoding="utf-8")
+
+main()
+EOF
+
+    rm -f "$check_out_file"
+
+    local prompt_text
+    prompt_text=$(cat "$prompt_file")
+    rm -f "$prompt_file"
+
+    _lemma_run_opencode "$prompt_text"
+    return $?
+}
+
+_lemma_fix_diagram() {
+    local target_path="$1"
+
+    python3 - "$target_path" << 'EOF'
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+def main() -> None:
+    target = Path(sys.argv[1]).resolve()
+    wikis = [target] if (target.is_file() and target.suffix == ".wiki") else sorted(target.rglob("*.wiki"))
+
+    def strip_accents(s: str) -> str:
+        nfkd = unicodedata.normalize("NFKD", s)
+        return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+
+    def norm_slug(term: str) -> str:
+        s = strip_accents(term.strip())
+        s = re.sub(r"[(),`']", "", s)
+        s = re.sub(r"\s+", "-", s)
+        s = re.sub(r"-+", "-", s)
+        return s.strip("-")
+
+    DEF_RE = re.compile(r"\{\{\s*block\.def\s*\}\}.*?\n\{\{\s*block\.end\s*\}\}", re.DOTALL)
+    DIAG_RE = re.compile(r"(^(?:::\s*)+\{\{\s*block\.diagram\s*\}\}\s*\n)(.*?)(^(?:::\s*)+\{\{\s*block\.end\s*\}\}\s*$)", re.MULTILINE | re.DOTALL)
+    NODE_LINE_RE = re.compile(r"^((?:::\s*)+node:\s*[A-Za-z0-9_-]+\s*,\s*)(-?\d+)(\s*,\s*)(-?\d+)(.*)$", re.MULTILINE)
+
+    fixed_blocks = 0
+    modified_files = 0
+
+    for wf in wikis:
+        if not target.is_file() and (wf.name.lower() == "index.wiki" or "readme" in wf.name.lower()):
+            continue
+        raw = wf.read_text(encoding="utf-8", errors="replace")
+        file_changed = False
+
+        def fix_def(dm: re.Match) -> str:
+            nonlocal fixed_blocks, file_changed
+            def_str = dm.group(0)
+            mc_def = re.search(r"^::\s*__context__:\s*(.+?)\s*$", def_str, re.MULTILINE)
+            mt_def = re.search(r"^::\s*term:\s*(.+?)\s*$", def_str, re.MULTILINE)
+            parent_ctx = mc_def.group(1).strip() if mc_def else "geral"
+            parent_term = mt_def.group(1).strip() if mt_def else "definicao"
+            diag_idx = 0
+
+            def fix_diag(gm: re.Match) -> str:
+                nonlocal fixed_blocks, file_changed, diag_idx
+                diag_idx += 1
+                open_line, body, close_line = gm.group(1), gm.group(2), gm.group(3)
+                prefix_m = re.match(r"^((?:::\s*)+)", open_line)
+                pref = prefix_m.group(1) if prefix_m else ":: "
+                changed_here = False
+
+                has_ctx = re.search(r"^(?:::\s*)+__context__:\s*(.+?)\s*$", body, re.MULTILINE)
+                has_id = re.search(r"^(?:::\s*)+__id__:\s*(.+?)\s*$", body, re.MULTILINE)
+                has_cap = re.search(r"^(?:::\s*)+caption:\s*(.+?)\s*$", body, re.MULTILINE)
+
+                header_add = []
+                if not has_ctx:
+                    header_add.append(f"{pref}__context__: {parent_ctx}\n")
+                    changed_here = True
+                if not has_id:
+                    suffix = f"-{diag_idx}" if diag_idx > 1 else ""
+                    header_add.append(f"{pref}__id__: diag-{norm_slug(parent_term)}{suffix}\n")
+                    changed_here = True
+                if header_add:
+                    body = "".join(header_add) + body
+
+                nodes = list(NODE_LINE_RE.finditer(body))
+                if nodes:
+                    min_x = min(int(nm.group(2)) for nm in nodes)
+                    min_y = min(int(nm.group(4)) for nm in nodes)
+                    if min_x < 0 or min_y < 0:
+                        dx = -min_x if min_x < 0 else 0
+                        dy = -min_y if min_y < 0 else 0
+                        def _shift_node(nm: re.Match) -> str:
+                            nx = int(nm.group(2)) + dx
+                            ny = int(nm.group(4)) + dy
+                            return f"{nm.group(1)}{nx}{nm.group(3)}{ny}{nm.group(5)}"
+                        body = NODE_LINE_RE.sub(_shift_node, body)
+                        changed_here = True
+
+                if not has_cap:
+                    if not body.endswith("\n"):
+                        body += "\n"
+                    body += f"{pref}caption: Diagrama associado a {parent_term}.\n"
+                    changed_here = True
+
+                if changed_here:
+                    fixed_blocks += 1
+                    file_changed = True
+                return open_line + body + close_line
+
+            return DIAG_RE.sub(fix_diag, def_str)
+
+        updated = DEF_RE.sub(fix_def, raw)
+        if file_changed and updated != raw:
+            wf.write_text(updated, encoding="utf-8")
+            modified_files += 1
+
+    if fixed_blocks:
+        print(f"Auto-repaired metadata/coordinates in {fixed_blocks} diagram block(s) across {modified_files} file(s).")
+
+main()
+EOF
+
+    local check_out_file check_out
+    check_out_file=$(mktemp)
+
+    _lemma_check diagram "$target_path" >"$check_out_file" 2>&1 || true
+    check_out=$(cat "$check_out_file")
+    echo "$check_out"
+
+    if grep -q "^Diagrams needing fixes: 0$" "$check_out_file" && grep -q "^Inline code candidates for a diagram: 0$" "$check_out_file"; then
+        rm -f "$check_out_file"
+        return 0
+    fi
+
+    if ! command -v opencode >/dev/null 2>&1; then
+        rm -f "$check_out_file"
+        echo "Error: 'opencode' not found in PATH to generate/fix diagrams."
+        return 1
+    fi
+
+    local prompt_file
+    prompt_file=$(mktemp)
+
+    python3 - "$target_path" "$check_out_file" "$prompt_file" << 'EOF'
+import re
+import sys
+from pathlib import Path
+
+def main() -> None:
+    target = Path(sys.argv[1]).resolve()
+    check_out = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()
+    prompt_path = Path(sys.argv[3])
+
+    def find_catalog_root(p: Path) -> Path:
+        cur = p if p.is_dir() else p.parent
+        for anc in [cur] + list(cur.parents):
+            if anc.name == "defs" or (anc / "defs").is_dir():
+                return (anc / "defs").resolve() if (anc / "defs").is_dir() else anc
+            if anc.name == "content":
+                return anc
+        return cur
+
+    cat_dir = find_catalog_root(target)
+    DIAG_SAMPLE_RE = re.compile(r"^\s*::\s*\{\{\s*block\.diagram\s*\}\}\n.*?\n\s*::\s*\{\{\s*block\.end\s*\}\}", re.MULTILINE | re.DOTALL)
+
+    samples = []
+    for wf in sorted(cat_dir.rglob("*.wiki")):
+        txt = wf.read_text(encoding="utf-8", errors="replace")
+        for m in DIAG_SAMPLE_RE.finditer(txt):
+            blk = m.group(0)
+            if "__context__:" in blk and "__id__:" in blk and "node:" in blk and "arrow:" in blk:
+                samples.append(blk)
+                if len(samples) >= 2:
+                    break
+        if len(samples) >= 2:
+            break
+
+    sample_text = "\n\n".join(samples) if samples else ""
+
+    check_lines = check_out.splitlines()
+    if len(check_lines) > 120:
+        check_excerpt = "\n".join(check_lines[:120]) + f"\n... ({len(check_lines) - 120} more lines)"
+    else:
+        check_excerpt = check_out
+
+    prompt = f"""Edit the .wiki file(s) at '{target}' to:
+1. Fix any broken `block.diagram` blocks listed under `[diag-fix]` (ensure valid `__context__`, unique `__id__`, `caption`, non-negative integer grid `node:` coordinates, and valid `arrow:` source/target nodes with `label=`).
+2. For definitions listed under `[diag-cand]`, add a clean orthogonal commutative `block.diagram` inside the corresponding `block.def`'s `:: details:` section to visually represent the relational/compositional identity, following the exact syntax of the repository examples below. Keep the inline/code statement intact or reference the diagram cleanly via `{{{{diagram:<context>.<id>:diagrama}}}}` where appropriate.
+Do NOT run `lemma` commands; inspect and edit the target .wiki file(s) directly.
+
+Diagnostic from `lemma check diagram`:
+{check_excerpt}
+
+Reference examples of valid `block.diagram` syntax from this repository:
+{sample_text}
+"""
+    prompt_path.write_text(prompt, encoding="utf-8")
+
+main()
+EOF
+
+    rm -f "$check_out_file"
+
+    local prompt_text
+    prompt_text=$(cat "$prompt_file")
+    rm -f "$prompt_file"
+
+    _lemma_run_opencode "$prompt_text"
+    return $?
+}
+
+_lemma_fix() {
+    local mode="$1"
+    shift 2>/dev/null || {
+        echo "Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+        return 1
+    }
+
+    case "$mode" in
+        links|code|diagram|index|syntax|all) ;;
+        *)
+            echo "Error: Unknown fix subcommand '$mode'. Expected: links, code, diagram, index, syntax, or all."
+            echo "Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+            return 1
+            ;;
+    esac
+
+    local target_path=""
+    local max_len=30
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --max)
+                if [[ -z "${2:-}" ]] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+                    echo "Error: --max requires a non-negative integer."
+                    return 1
+                fi
+                max_len="$2"
+                shift 2
+                ;;
+            *)
+                if [[ -z "$target_path" ]]; then
+                    target_path="$1"
+                else
+                    echo "Error: Unexpected argument '$1'."
+                    return 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    [[ -z "$target_path" ]] && target_path="."
+
+    if [[ ! -e "$target_path" ]]; then
+        echo "Error: Path '$target_path' not found."
+        return 1
+    fi
+
+    case "$mode" in
+        index)
+            _lemma_fix_index "$target_path"
+            ;;
+        syntax)
+            _lemma_fix_syntax "$target_path"
+            ;;
+        code)
+            _lemma_fix_code "$target_path" "$max_len"
+            ;;
+        links)
+            _lemma_fix_links "$target_path"
+            ;;
+        diagram)
+            _lemma_fix_diagram "$target_path"
+            ;;
+        all)
+            _lemma_fix_index "$target_path"
+            _lemma_fix_syntax "$target_path"
+            _lemma_fix_code "$target_path" "$max_len"
+            _lemma_fix_links "$target_path"
+            _lemma_fix_diagram "$target_path"
+            ;;
+    esac
+}
+
+_lemma_static_conf() {
+    local dist="$1"
+    cat <<EOF
+declare -ga ENVS=("$LEMMA_ENV") WIKIS=("$LEMMA_WIKI"); declare -gA ENV_VARS=(["$LEMMA_ENV"]="path:./,bin:./bin,tmp:./tmp,sec:./sec,mnt:./mnt") ENV_TOOLS=(["$LEMMA_ENV"]="omni@@wiki,") WIKI_VARS=(["$LEMMA_WIKI"]="path:$LEMMA_ROOT,content:$LEMMA_SRC_DIR,dist:$dist,template:$LEMMA_TEMPLATE_DIR,static:$LEMMA_STATIC_DIR,assets:$LEMMA_ASSETS_DIR,domain:$LEMMA_WIKI_DOMAIN") WIKI_AUTHORS=(["$LEMMA_WIKI::yuri"]="name:\"Yuri Ximenes\",url:\"https://ximenesyuri.com\""); __ENV="$LEMMA_ENV"
+EOF
+}
+
+_lemma_filter_rc() {
+    local src="$1" line
+    [[ -f "$src" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "declare -a WIKIS="*|"declare -A WIKI_VARS="*|"declare -A WIKI_AUTHORS="*|"declare -ga ENVS"*|"declare -gA ENV_VARS"*|"ENVS+="*|"ENV_VARS["*|"__ENV="*|"WIKIS+="*|"ENV_TOOLS["*|"PROVIDERS_LOCAL["*) continue ;;
+        esac
+        printf '%s\n' "$line"
+    done < "$src"
+}
+
+_lemma_prep_conf() {
+    local src="$1" dst="$2" dist="$3"
+    mkdir -p "$(dirname -- "$dst")" || return 1
+    {
+        _lemma_static_conf "$dist"
+        _lemma_filter_rc "$src"
+    } > "$dst"
+}
+
+_lemma_require_deps() {
+    local dep
+    for dep in git curl; do
+        if ! command -v "$dep" >/dev/null 2>&1; then
+            printf 'error: missing %s!\n' "$dep" >&2
+            return 1
+        fi
+    done
+}
+
+_lemma_require_omni() {
+    if [[ ! -f "$LEMMA_OMNI/init" || ! -f "$LEMMA_OMNIRC" ]]; then
+        printf "error: tool 'wiki' not found. Try 'lemma install'.\n" >&2
+        return 1
+    fi
+}
+
+_lemma_run_isolated() {
+    local fn="$1"
+    shift
+    if [[ -z "$LEMMA_INIT_PATH" || ! -f "$LEMMA_INIT_PATH" ]]; then
+        printf 'error: could not locate the lemma tool entrypoint\n' >&2
+        return 1
+    fi
+    # Run repository commands in a clean bash process. The caller's shell may
+    # already have another omni instance loaded (with its own arrays and
+    # aliases), which conflicts with the .omni installation used here.
+    "${BASH:-bash}" --noprofile --norc -c '
+        lemma_init="$1"
+        lemma_project="$2"
+        lemma_fn="$3"
+        shift 3
+        source "$lemma_init" || exit 1
+        __lemma__ || exit 1
+        LEMMA_PROJECT="$lemma_project"
+        _lemma_configure
+        "$lemma_fn" "$@"
+    ' lemma "$LEMMA_INIT_PATH" "$LEMMA_ROOT" "$fn" "$@"
+}
+
+_lemma_require_publish_env() {
+    if [[ -z "${MGC_OS_ACCESS_ID:-}" ]]; then
+        printf 'error: MGC_OS_ACCESS_ID not set\n' >&2
+        return 1
+    fi
+    if [[ -z "${MGC_OS_ACCESS_SECRET:-}" ]]; then
+        printf 'error: MGC_OS_ACCESS_SECRET not set\n' >&2
+        return 1
+    fi
+}
+
+_lemma_install_self() {
+    local tool_dir="$LEMMA_OMNI_DIR/tools/lemma"
+    [[ -f "$tool_dir/init" ]] && return 0
+
+    local init="${LEMMA_INIT_PATH:-}"
+    [[ -n "$init" && -f "$init" ]] || return 1
+    local tool_root="${init%/*}"
+    [[ "$tool_root" == "$tool_dir" ]] && return 0
+
+    if [[ -e "$tool_dir" || -L "$tool_dir" ]]; then
+        rm -rf "$tool_dir" || return 1
+    fi
+    mkdir -p "$LEMMA_OMNI_DIR/tools" || return 1
+    ln -sfn "$tool_root" "$tool_dir"
+}
+
+_lemma_write_conf() {
+    local tool_dir="$LEMMA_OMNI_DIR/tools/lemma"
+    mkdir -p "$LEMMA_OMNI_DIR" || return 1
+    {
+        _lemma_static_conf "$LEMMA_DIST_DIR"
+        printf 'ENV_VARS["%s"]="path:%s,bin:%s/bin,tmp:%s/tmp,sec:%s/sec,mnt:%s/mnt"\n' \
+            "$LEMMA_ENV" "$LEMMA_ROOT" "$LEMMA_ROOT" "$LEMMA_ROOT" "$LEMMA_ROOT" "$LEMMA_ROOT"
+        printf 'ENV_TOOLS["%s"]="omni@@wiki,path@@%s,"\n' "$LEMMA_ENV" "$tool_dir"
+    } > "$LEMMA_OMNIRC"
+    rm -f "$LEMMA_OMNI_DIR/.init.cache"
+}
+
+_lemma_install() {
+    _lemma_require_deps || return 1
+
+    if [[ -d "$LEMMA_OMNI" ]]; then
+        printf 'log: omni already exists.\n'
+    else
+        printf 'log: installing omni...\n'
+        git clone https://github.com/omnishell/omni "$LEMMA_OMNI" 2>/dev/null || true
+    fi
+    if [[ ! -f "$LEMMA_OMNI/init" ]]; then
+        printf 'error: could not find %s/init\n' "$LEMMA_OMNI" >&2
+        return 1
+    fi
+
+    if [[ ! -d "$LEMMA_WIKI_TOOL" ]]; then
+        printf 'log: installing wiki tool...\n'
+        mkdir -p "$LEMMA_OMNI_DIR/tools" || return 1
+        git clone https://github.com/omnishell/wiki "$LEMMA_WIKI_TOOL" 2>/dev/null || true
+    fi
+    if [[ ! -f "$LEMMA_WIKI_TOOL/init" ]]; then
+        printf 'error: could not find %s/init\n' "$LEMMA_WIKI_TOOL" >&2
+        return 1
+    fi
+
+    export OMNI="$LEMMA_OMNI_DIR"
+    export OMNIRC="$LEMMA_OMNIRC"
+    mkdir -p "$LEMMA_OMNI_DIR/providers/omni/tools" || return 1
+    ln -sfn "$LEMMA_WIKI_TOOL" "$LEMMA_OMNI_DIR/providers/omni/tools/wiki"
+    [[ -f "$LEMMA_WIKI_TOOL/wiki" ]] || ln -sfn init "$LEMMA_WIKI_TOOL/wiki"
+    _lemma_install_self || return 1
+    _lemma_write_conf || return 1
+    printf 'done: omni has been installed.\n'
+}
+
+_lemma_reinstall() {
+    if [[ -z "$LEMMA_OMNI_DIR" || "$LEMMA_OMNI_DIR" == "/" ]]; then
+        printf 'error: refusing to remove an invalid omni directory.\n' >&2
+        return 1
+    fi
+
+    # Keep the lemma tool (which lives inside .omni) available across the
+    # reinstall.
+    if [[ -d "$LEMMA_OMNI_DIR" ]]; then
+        find "$LEMMA_OMNI_DIR" -mindepth 1 -maxdepth 1 ! -name tools -exec rm -rf {} + || return 1
+        if [[ -d "$LEMMA_OMNI_DIR/tools" ]]; then
+            find "$LEMMA_OMNI_DIR/tools" -mindepth 1 -maxdepth 1 ! -name lemma -exec rm -rf {} + || return 1
+        fi
+    fi
+    _lemma_install
+}
+
+_lemma_uninstall() {
+    case "${1:-}" in
+        "") ;;
+        -h|--help) _lemma_help uninstall; return 0 ;;
+        *)
+            printf "error: unknown uninstall option '%s'.\n" "$1" >&2
+            return 1
+            ;;
+    esac
+
+    if [[ -z "$LEMMA_OMNI_DIR" || "$LEMMA_OMNI_DIR" == "/" ]]; then
+        printf 'error: refusing to remove an invalid omni directory.\n' >&2
+        return 1
+    fi
+
+    if [[ -d "$LEMMA_OMNI_DIR" ]]; then
+        rm -rf "$LEMMA_OMNI_DIR" || return 1
+        printf 'removed %s\n' "$LEMMA_OMNI_DIR"
+    else
+        printf 'log: %s not found.\n' "$LEMMA_OMNI_DIR"
+    fi
+
+    local rc="${BASHRC:-${HOME:?HOME is not set}/.bashrc}"
+    if [[ -f "$rc" ]] && grep -qF '# >>> lemma >>>' "$rc"; then
+        local tmp
+        tmp="$(mktemp "${rc}.lemma.XXXXXX")" || return 1
+        if ! awk -v begin='# >>> lemma >>>' -v end='# <<< lemma <<<' '
+            $0 == begin { skip = 1; next }
+            $0 == end   { skip = 0; next }
+            !skip       { print }
+        ' "$rc" > "$tmp"; then
+            rm -f "$tmp"
+            return 1
+        fi
+        cat "$tmp" > "$rc"
+        rm -f "$tmp"
+        printf 'done: removed the lemma loader from %s\n' "$rc"
+    else
+        printf 'log: no lemma loader found in %s\n' "$rc"
+    fi
+
+    printf 'done: lemma has been uninstalled.\n'
+    printf 'note: content/, dist/ and .cache/ were kept.\n'
+}
+
+_lemma_build() {
+    _lemma_require_omni || return 1
+
+    local conf="$LEMMA_CACHE_DIR/build/omnirc"
+    _lemma_prep_conf "$LEMMA_OMNIRC" "$conf" "$LEMMA_DIST_DIR" || return 1
+
+    export OMNI="$LEMMA_OMNI_DIR"
+    export OMNIRC="$conf"
+    rm -f "$LEMMA_OMNI_DIR/.init.cache"
+    source "$LEMMA_OMNI/init" || return 1
+    rm -f "$LEMMA_OMNI_DIR/.init.cache"
+
+    printf 'Running native wiki build for %s...\n' "$LEMMA_WIKI"
+    omni --conf "$conf" tools call wiki build "$LEMMA_WIKI" --cache "$LEMMA_CACHE_DIR" --provider omni
+}
+
+_lemma_rebuild() {
+    if [[ -d "$LEMMA_DIST_DIR" ]]; then
+        rm -rf "$LEMMA_DIST_DIR" || return 1
+    fi
+    _lemma_build "$@"
+}
+
+_lemma_serve() {
+    local watch=0 port="${SERVE_PORT:-8080}" open="" jobs=""
+    while (( $# > 0 )); do
+        case "$1" in
+            -w|--watch) watch=1; shift ;;
+            -p|--port)
+                if [[ -z "${2:-}" ]]; then
+                    printf 'error: %s requires a port.\n' "$1" >&2
+                    return 1
+                fi
+                port="$2"; shift 2 ;;
+            --port=*) port="${1#*=}"; shift ;;
+            -o|--open) open=1; shift ;;
+            --no-open) open=0; shift ;;
+            -j|--jobs)
+                if [[ -z "${2:-}" ]]; then
+                    printf 'error: %s requires a number.\n' "$1" >&2
+                    return 1
+                fi
+                jobs="$2"; shift 2 ;;
+            --jobs=*) jobs="${1#*=}"; shift ;;
+            -h|--help) _lemma_usage; return 0 ;;
+            *)
+                printf "error: unknown serve option '%s'.\n" "$1" >&2
+                return 1 ;;
+        esac
+    done
+
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        printf "error: invalid port '%s'.\n" "$port" >&2
+        return 1
+    fi
+    if [[ -n "$jobs" ]] && ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+        printf "error: invalid jobs '%s'.\n" "$jobs" >&2
+        return 1
+    fi
+    if [[ -z "$open" ]]; then
+        open=$watch
+        [[ "${SERVE_OPEN:-1}" == "0" ]] && open=0
+    fi
+
+    _lemma_require_omni || return 1
+    if (( watch == 0 )) && [[ ! -d "$LEMMA_DIST_DIR" ]]; then
+        printf '%s not found. Try `lemma build`\n' "$LEMMA_DIST_DIR" >&2
+        return 1
+    fi
+
+    local dist="$LEMMA_DIST_DIR" conf="$LEMMA_CACHE_DIR/serve/omnirc"
+    if (( watch == 1 )); then
+        dist="$LEMMA_WATCH_DIR"
+        conf="$LEMMA_WATCH_CACHE_DIR/omnirc"
+    fi
+    _lemma_prep_conf "$LEMMA_OMNIRC" "$conf" "$dist" || return 1
+
+    export OMNI="$LEMMA_OMNI_DIR"
+    export OMNIRC="$conf"
+    rm -f "$LEMMA_OMNI_DIR/.init.cache"
+    source "$LEMMA_OMNI/init" || return 1
+    rm -f "$LEMMA_OMNI_DIR/.init.cache"
+    if ! omni --conf "$conf" tools call wiki ls --provider omni > /dev/null; then
+        printf "error: tool 'wiki' not found. Try 'lemma install'.\n" >&2
+        return 1
+    fi
+
+    local -a srv_args
+    if (( watch == 1 )); then
+        mkdir -p "$LEMMA_WATCH_DIR" "$LEMMA_WATCH_CACHE_DIR" || return 1
+        local lock="$LEMMA_WATCH_CACHE_DIR/serve.pid"
+        if [[ -f "$lock" ]]; then
+            local old_pid=""
+            read -r old_pid < "$lock" || true
+            if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+                printf "error: another 'lemma serve --watch' is running (pid %s). Stop it first.\n" "$old_pid" >&2
+                return 1
+            fi
+        fi
+        printf '%s\n' "$BASHPID" > "$lock" || return 1
+        trap 'rm -f "$lock"' EXIT
+        trap 'exit 130' INT TERM
+
+        srv_args=(--watch --port "$port" --dist "$LEMMA_WATCH_DIR" --cache "$LEMMA_WATCH_CACHE_DIR")
+        [[ -n "$jobs" ]] && srv_args+=(--jobs "$jobs")
+        (( open == 1 )) && srv_args+=(--open)
+        omni --conf "$conf" tools call wiki serve "$LEMMA_WIKI" "${srv_args[@]}" --provider omni
+    else
+        srv_args=(--port "$port")
+        [[ -n "$jobs" ]] && srv_args+=(--jobs "$jobs")
+        (( open == 1 )) && srv_args+=(--open)
+        omni --conf "$conf" tools call wiki serve "$LEMMA_WIKI" "${srv_args[@]}" --provider omni
+    fi
+}
+
+_lemma_publish() {
+    if [[ ! -d "$LEMMA_DIST_DIR" ]]; then
+        printf '%s not found. Try `lemma build`\n' "$LEMMA_DIST_DIR" >&2
+        return 1
+    fi
+    _lemma_require_publish_env || return 1
+    if ! command -v curl >/dev/null 2>&1; then
+        printf 'error: missing curl!\n' >&2
+        return 1
+    fi
+
+    printf 'Publishing %s to %s/%s...\n' "$LEMMA_DIST_DIR" "$LEMMA_MGC_BUCKET" "$LEMMA_MGC_DEST_DIR"
+    mkdir -p "$LEMMA_CACHE_DIR" || return 1
+    [[ -f "$LEMMA_CACHE_SYNC_FILE" ]] || : > "$LEMMA_CACHE_SYNC_FILE"
+    cp "$LEMMA_CACHE_SYNC_FILE" "$LEMMA_CACHE_SYNC_FILE.old" 2>/dev/null || true
+    : > "$LEMMA_CACHE_SYNC_FILE.new"
+
+    local file s3_key hash old_hash ctype http_code
+    while IFS= read -r file; do
+        s3_key="${file#./}"
+        hash="$(cksum "$file" | awk '{print $1 "_" $2}')"
+        old_hash="$(awk -v k="$s3_key" '$2 == k {print $1}' "$LEMMA_CACHE_SYNC_FILE")"
+        if [[ "$hash" == "$old_hash" ]]; then
+            printf 'skipping %s (unmodified)...\n' "$s3_key"
+            printf '%s %s\n' "$hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
+            continue
+        fi
+
+        case "$file" in
+            *.html) ctype="text/html" ;;
+            *.css)  ctype="text/css" ;;
+            *.js)   ctype="application/javascript" ;;
+            *.json) ctype="application/json" ;;
+            *.png)  ctype="image/png" ;;
+            *.jpg|*.jpeg) ctype="image/jpeg" ;;
+            *.svg)  ctype="image/svg+xml" ;;
+            *)
+                if command -v file >/dev/null 2>&1; then
+                    ctype="$(file -b --mime-type "$file")"
+                else
+                    ctype="application/octet-stream"
+                fi
+                ;;
+        esac
+
+        printf 'sending %s (Content-Type: %s)...\n' "$s3_key" "$ctype"
+        http_code="$(curl -s -o /dev/null -w "%{http_code}" --user "$MGC_OS_ACCESS_ID:$MGC_OS_ACCESS_SECRET" \
+            --aws-sigv4 "aws:amz:$LEMMA_MGC_REGION:s3" \
+            -H "x-amz-acl: public-read" \
+            -H "Content-Type: $ctype" \
+            -T "$file" \
+            "$LEMMA_MGC_ENDPOINT/$LEMMA_MGC_BUCKET/$LEMMA_MGC_DEST_DIR/$s3_key")"
+
+        if [[ "$http_code" -eq 200 || "$http_code" -eq 204 || "$http_code" -eq 201 ]]; then
+            printf '%s %s\n' "$hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
+        else
+            printf 'error: failed to upload %s (HTTP %s)\n' "$s3_key" "$http_code" >&2
+            if [[ -n "$old_hash" ]]; then
+                printf '%s %s\n' "$old_hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
+            fi
+        fi
+    done < <(builtin cd "$LEMMA_DIST_DIR" && find . -type f -not -path "*/.cache/*" | sort)
+
+    mv "$LEMMA_CACHE_SYNC_FILE.new" "$LEMMA_CACHE_SYNC_FILE"
+}
+
+_lemma_sync() {
+    _lemma_publish "$@" || return 1
+
+    printf 'Syncing: checking for deleted files in %s...\n' "$LEMMA_DIST_DIR"
+    if [[ -f "$LEMMA_CACHE_SYNC_FILE.old" ]]; then
+        local old_hash old_key
+        while read -r old_hash old_key; do
+            [[ -n "${old_key:-}" ]] || continue
+            if ! awk -v k="$old_key" '$2 == k {f=1} END {exit !f}' "$LEMMA_CACHE_SYNC_FILE"; then
+                printf 'deleting %s from remote...\n' "$old_key"
+                curl -s -o /dev/null -w "deleted $old_key (HTTP %{http_code})\n" \
+                    --user "$MGC_OS_ACCESS_ID:$MGC_OS_ACCESS_SECRET" \
+                    --aws-sigv4 "aws:amz:$LEMMA_MGC_REGION:s3" \
+                    -X DELETE \
+                    "$LEMMA_MGC_ENDPOINT/$LEMMA_MGC_BUCKET/$LEMMA_MGC_DEST_DIR/$old_key"
+            fi
+        done < "$LEMMA_CACHE_SYNC_FILE.old"
+    fi
+}
+
+_lemma_help() {
+    local cmd="${1:-}"
+    case "$cmd" in
+        ""|help) _lemma_usage ;;
+        move) _lemma_usage_move ;;
+        check|fix)
+            printf 'Usage: lemma %s <links|code|diagram|index|syntax|all> [path] [--max <number>]\n' "$cmd"
+            ;;
+        serve)
+            cat <<'EOF'
+Usage: lemma serve [-w|--watch] [-p|--port <port>] [-o|--open] [--no-open] [-j|--jobs <n>]
+
+Without -w, serve the already built dist/ directory.
+With -w, watch content/ and rebuild the site on changes.
+EOF
+            ;;
+        install|reinstall|uninstall|build|rebuild|publish|sync)
+            printf 'Usage: lemma %s\n' "$cmd"
+            ;;
+        *)
+            printf "error: unknown command '%s'.\n\n" "$cmd" >&2
+            _lemma_usage >&2
+            return 1
+            ;;
+    esac
+}
+
+lemma() {
+    _lemma_configure
+    local cmd="${1:-help}"
+    (( $# > 0 )) && shift
+
+    case "$cmd" in
+        install)   ( _lemma_install "$@" ) ;;
+        reinstall) ( _lemma_reinstall "$@" ) ;;
+        uninstall) ( _lemma_uninstall "$@" ) ;;
+        build)     _lemma_run_isolated _lemma_build "$@" ;;
+        rebuild)   _lemma_run_isolated _lemma_rebuild "$@" ;;
+        serve)     _lemma_run_isolated _lemma_serve "$@" ;;
+        publish)   ( _lemma_publish "$@" ) ;;
+        sync)      ( _lemma_sync "$@" ) ;;
+        check)
+            if (( $# == 0 )); then
+                _lemma_help check >&2
+                return 1
+            fi
+            _lemma_check "$@"
+            ;;
+        fix)
+            if (( $# == 0 )); then
+                _lemma_help fix >&2
+                return 1
+            fi
+            _lemma_fix "$@"
+            ;;
+        move) _lemma_move "$@" ;;
+        help|-h|--help) _lemma_help "$@" ;;
+        *)
+            printf "error: unknown command '%s'.\n\n" "$cmd" >&2
+            _lemma_usage >&2
+            return 1
+            ;;
+    esac
+}
+
+_lemma_complete() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    if (( COMP_CWORD == 1 )); then
+        COMPREPLY=( $(compgen -W "install reinstall uninstall build rebuild serve publish sync check fix move help" -- "$cur") )
+        return 0
+    fi
+
+    case "${COMP_WORDS[1]}" in
+        check|fix)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W "links code diagram index syntax all" -- "$cur") )
+                return 0
+            fi
+            if [[ "$prev" == "--max" ]]; then
+                COMPREPLY=( $(compgen -W "20 30 40 50 60 80" -- "$cur") )
+                return 0
+            fi
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--max" -- "$cur") )
+                return 0
+            fi
+            _filedir 2>/dev/null || COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        serve)
+            if [[ "$prev" == "-p" || "$prev" == "--port" ]]; then
+                COMPREPLY=( $(compgen -W "8080 3000 4000 8000" -- "$cur") )
+                return 0
+            fi
+            if [[ "$prev" == "-j" || "$prev" == "--jobs" ]]; then
+                COMPREPLY=( $(compgen -W "1 2 4 8" -- "$cur") )
+                return 0
+            fi
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "-w --watch -p --port -o --open --no-open -j --jobs" -- "$cur") )
+                return 0
+            fi
+            return 0
+            ;;
+        move)
+            if (( COMP_CWORD == 2 )); then
+                COMPREPLY=( $(compgen -W "up down" -- "$cur") )
+                return 0
+            fi
+            if (( COMP_CWORD == 3 )); then
+                COMPREPLY=( $(compgen -W "1 2 5 10" -- "$cur") )
+                return 0
+            fi
+            case "$prev" in
+                -f|--from|-t|--to)
+                    COMPREPLY=( $(compgen -W "0 1 2 3 4 5 6 7 8 9 10" -- "$cur") )
+                    return 0
+                    ;;
+            esac
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "-f --from -t --to" -- "$cur") )
+                return 0
+            fi
+            _filedir 2>/dev/null || COMPREPLY=( $(compgen -f -- "$cur") )
+            return 0
+            ;;
+        help)
+            COMPREPLY=( $(compgen -W "install reinstall uninstall build rebuild serve publish sync check fix move" -- "$cur") )
+            return 0
+            ;;
+    esac
+}
+
+lemma.__compl__() {
+    _lemma_complete "$@"
+}
+
+lemma.__help__() {
+    _lemma_help "$@"
+}
+
+__lemma__.__init__() {
+    if declare -f __compl >/dev/null 2>&1; then
+        __compl lemma
+    else
+        complete -F lemma.__compl__ lemma
+    fi
+}
+
+}
+
+if [[ "${_lemma_restore_aliases:-0}" == "1" ]]; then
+    shopt -s expand_aliases
+    unset _lemma_restore_aliases
+fi
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    __lemma__
+    __lemma__.__init__
+    lemma "$@"
+fi
