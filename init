@@ -80,7 +80,7 @@ Usage: lemma <command> [options]
 
 Repository:
   install                    Install omni and the wiki tool in .omni
-  reinstall                  Remove .omni and install everything again
+  update [-a|--all]          Update the lemma CLI; with -a, reinstall omni and wiki
   uninstall                  Remove .omni and the .bashrc loader
   build                      Build the wiki into dist/
   rebuild                    Remove dist/ and build from scratch
@@ -1787,6 +1787,73 @@ _lemma_reinstall() {
     _lemma_install
 }
 
+_lemma_tool_source() {
+    local source="${LEMMA_TOOL_SOURCE:-}"
+    if [[ -z "$source" ]]; then
+        if [[ -f "$LEMMA_ROOT/../cli/init" ]]; then
+            source="$LEMMA_ROOT/../cli"
+        else
+            source="https://github.com/lemmagrp/cli.git"
+        fi
+    fi
+    printf '%s\n' "$source"
+}
+
+_lemma_update_self() {
+    local tool_dir="$LEMMA_OMNI_DIR/tools/lemma"
+    local source
+    source="$(_lemma_tool_source)"
+
+    if [[ -e "$tool_dir/.git" ]]; then
+        printf 'log: updating lemma tool...\n'
+        git -C "$tool_dir" pull --ff-only || return 1
+    else
+        printf 'log: installing lemma tool from %s...\n' "$source"
+        if [[ -e "$tool_dir" || -L "$tool_dir" ]]; then
+            rm -rf "$tool_dir" || return 1
+        fi
+        mkdir -p "$LEMMA_OMNI_DIR/tools" || return 1
+        if [[ -d "$source" ]]; then
+            ln -sfn "$source" "$tool_dir" || return 1
+        else
+            git clone --depth 1 "$source" "$tool_dir" || return 1
+        fi
+    fi
+
+    if [[ ! -f "$tool_dir/init" ]]; then
+        printf 'error: could not find %s/init\n' "$tool_dir" >&2
+        return 1
+    fi
+}
+
+_lemma_update() {
+    local all=0
+    while (( $# > 0 )); do
+        case "$1" in
+            -a|--all) all=1 ;;
+            -h|--help) _lemma_help update; return 0 ;;
+            *)
+                printf "error: unknown update option '%s'.\n" "$1" >&2
+                return 1 ;;
+        esac
+        shift
+    done
+
+    if ! command -v git >/dev/null 2>&1; then
+        printf 'error: missing git!\n' >&2
+        return 1
+    fi
+
+    _lemma_update_self || return 1
+
+    if (( all == 1 )); then
+        _lemma_reinstall || return 1
+        printf 'done: lemma and its dependencies have been updated.\n'
+    else
+        printf 'done: lemma has been updated.\n'
+    fi
+}
+
 _lemma_uninstall() {
     case "${1:-}" in
         "") ;;
@@ -2049,7 +2116,15 @@ Without -w, serve the already built dist/ directory.
 With -w, watch content/ and rebuild the site on changes.
 EOF
             ;;
-        install|reinstall|uninstall|build|rebuild|publish|sync)
+        update)
+            cat <<'EOF'
+Usage: lemma update [-a|--all]
+
+Update the lemma CLI to the latest version.
+With -a/--all, also reinstall the project-local omni framework and wiki tool.
+EOF
+            ;;
+        install|uninstall|build|rebuild|publish|sync)
             printf 'Usage: lemma %s\n' "$cmd"
             ;;
         *)
@@ -2067,7 +2142,17 @@ lemma() {
 
     case "$cmd" in
         install)   ( _lemma_install "$@" ) ;;
-        reinstall) ( _lemma_reinstall "$@" ) ;;
+        update)
+            ( _lemma_update "$@" )
+            local status=$?
+            local init="$LEMMA_OMNI_DIR/tools/lemma/init"
+            if (( status == 0 )) && [[ -f "$init" ]]; then
+                source "$init" >/dev/null 2>&1 \
+                    && __lemma__ >/dev/null 2>&1 \
+                    && __lemma__.__init__ >/dev/null 2>&1
+            fi
+            return "$status"
+            ;;
         uninstall) ( _lemma_uninstall "$@" ) ;;
         build)     _lemma_run_isolated _lemma_build "$@" ;;
         rebuild)   _lemma_run_isolated _lemma_rebuild "$@" ;;
@@ -2104,11 +2189,18 @@ _lemma_complete() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     if (( COMP_CWORD == 1 )); then
-        COMPREPLY=( $(compgen -W "install reinstall uninstall build rebuild serve publish sync check fix move help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "install update uninstall build rebuild serve publish sync check fix move help" -- "$cur") )
         return 0
     fi
 
     case "${COMP_WORDS[1]}" in
+        update)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "-a --all" -- "$cur") )
+                return 0
+            fi
+            return 0
+            ;;
         check|fix)
             if (( COMP_CWORD == 2 )); then
                 COMPREPLY=( $(compgen -W "links code diagram index syntax all" -- "$cur") )
@@ -2163,7 +2255,7 @@ _lemma_complete() {
             return 0
             ;;
         help)
-            COMPREPLY=( $(compgen -W "install reinstall uninstall build rebuild serve publish sync check fix move" -- "$cur") )
+            COMPREPLY=( $(compgen -W "install update uninstall build rebuild serve publish sync check fix move" -- "$cur") )
             return 0
             ;;
     esac

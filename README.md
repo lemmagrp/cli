@@ -8,7 +8,7 @@ The tool detects the project root from the current directory by looking for `.le
 
 # Features
 
-- Project-local omni and wiki installation (`lemma install`, `lemma reinstall`, `lemma uninstall`).
+- Project-local omni and wiki installation (`lemma install`, `lemma update`, `lemma uninstall`).
 - Incremental builds and full rebuilds (`lemma build`, `lemma rebuild`).
 - Local preview server with optional watch/rebuild mode (`lemma serve`, `lemma serve --watch`).
 - Publishing and remote synchronization (`lemma publish`, `lemma sync`).
@@ -58,7 +58,8 @@ lemma <command> [options]
 | Command | Description |
 | --- | --- |
 | `lemma install` | Install omni, the wiki tool, and this CLI as an omni tool in `.omni` |
-| `lemma reinstall` | Remove `.omni` and install everything again |
+| `lemma update` | Update the lemma CLI to the latest version |
+| `lemma update -a` / `--all` | Update the CLI and reinstall omni and the wiki tool |
 | `lemma uninstall` | Remove `.omni` and the `.bashrc` loader |
 | `lemma build` | Build the wiki into `dist/` |
 | `lemma rebuild` | Remove `dist/` and build from scratch |
