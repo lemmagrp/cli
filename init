@@ -1966,7 +1966,7 @@ _lemma_publish() {
 
     local file s3_key hash old_hash ctype http_code
     while IFS= read -r file; do
-        s3_key="${file#./}"
+        s3_key="${file#"$LEMMA_DIST_DIR"/}"
         hash="$(cksum "$file" | awk '{print $1 "_" $2}')"
         old_hash="$(awk -v k="$s3_key" '$2 == k {print $1}' "$LEMMA_CACHE_SYNC_FILE")"
         if [[ "$hash" == "$old_hash" ]]; then
@@ -2008,7 +2008,7 @@ _lemma_publish() {
                 printf '%s %s\n' "$old_hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
             fi
         fi
-    done < <(builtin cd "$LEMMA_DIST_DIR" && find . -type f -not -path "*/.cache/*" | sort)
+    done < <(find "$LEMMA_DIST_DIR" -type f -not -path "*/.cache/*" | sort)
 
     mv "$LEMMA_CACHE_SYNC_FILE.new" "$LEMMA_CACHE_SYNC_FILE"
 }
