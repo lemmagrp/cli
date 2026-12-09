@@ -1,0 +1,399 @@
+#! /bin/bash
+
+__repo__() {
+    _lemma_install_self() {
+        local tool_dir="$LEMMA_OMNI_DIR/tools/lemma"
+        [[ -f "$tool_dir/init" ]] && return 0
+
+        local init="${LEMMA_INIT_PATH:-}"
+        [[ -n "$init" && -f "$init" ]] || return 1
+        local tool_root="${init%/*}"
+        [[ "$tool_root" == "$tool_dir" ]] && return 0
+
+        if [[ -e "$tool_dir" || -L "$tool_dir" ]]; then
+            rm -rf "$tool_dir" || return 1
+        fi
+        mkdir -p "$LEMMA_OMNI_DIR/tools" || return 1
+        ln -sfn "$tool_root" "$tool_dir"
+    }
+
+    _lemma_write_conf() {
+        local tool_dir="$LEMMA_OMNI_DIR/tools/lemma"
+        local authors_line=""
+        if [[ -f "$LEMMA_OMNIRC" ]]; then
+            authors_line="$(awk '/^declare -[a-zA-Z]*A WIKI_AUTHORS=/{line=$0} END{print line}' "$LEMMA_OMNIRC")"
+            authors_line="${authors_line/#declare -gA WIKI_AUTHORS=/declare -A WIKI_AUTHORS=}"
+        fi
+        mkdir -p "$LEMMA_OMNI_DIR" || return 1
+        {
+            _lemma_static_conf "$LEMMA_DIST_DIR"
+            printf 'ENV_VARS["%s"]="path:%s,bin:%s/bin,tmp:%s/tmp,sec:%s/sec,mnt:%s/mnt"\n' \
+                "$LEMMA_ENV" "$LEMMA_ROOT" "$LEMMA_ROOT" "$LEMMA_ROOT" "$LEMMA_ROOT" "$LEMMA_ROOT"
+            printf 'ENV_TOOLS["%s"]="omni@@wiki,path@@%s,"\n' "$LEMMA_ENV" "$tool_dir"
+            [[ -n "$authors_line" ]] && printf '%s\n' "$authors_line"
+        } > "$LEMMA_OMNIRC"
+        rm -f "$LEMMA_OMNI_DIR/.init.cache"
+    }
+
+    _lemma_install() {
+        _lemma_require_deps || return 1
+
+        if [[ -d "$LEMMA_OMNI" ]]; then
+            printf 'log: omni already exists.\n'
+        else
+            printf 'log: installing omni...\n'
+            git clone https://github.com/omnishell/omni "$LEMMA_OMNI" 2>/dev/null || true
+        fi
+        if [[ ! -f "$LEMMA_OMNI/init" ]]; then
+            printf 'error: could not find %s/init\n' "$LEMMA_OMNI" >&2
+            return 1
+        fi
+
+        if [[ ! -d "$LEMMA_WIKI_TOOL" ]]; then
+            printf 'log: installing wiki tool...\n'
+            mkdir -p "$LEMMA_OMNI_DIR/tools" || return 1
+            git clone https://github.com/omnishell/wiki "$LEMMA_WIKI_TOOL" 2>/dev/null || true
+        fi
+        if [[ ! -f "$LEMMA_WIKI_TOOL/init" ]]; then
+            printf 'error: could not find %s/init\n' "$LEMMA_WIKI_TOOL" >&2
+            return 1
+        fi
+
+        export OMNI="$LEMMA_OMNI_DIR"
+        export OMNIRC="$LEMMA_OMNIRC"
+        mkdir -p "$LEMMA_OMNI_DIR/providers/omni/tools" || return 1
+        ln -sfn "$LEMMA_WIKI_TOOL" "$LEMMA_OMNI_DIR/providers/omni/tools/wiki"
+        [[ -f "$LEMMA_WIKI_TOOL/wiki" ]] || ln -sfn init "$LEMMA_WIKI_TOOL/wiki"
+        _lemma_install_self || return 1
+        _lemma_write_conf || return 1
+        printf 'done: omni has been installed.\n'
+    }
+
+    _lemma_reinstall() {
+        if [[ -z "$LEMMA_OMNI_DIR" || "$LEMMA_OMNI_DIR" == "/" ]]; then
+            printf 'error: refusing to remove an invalid omni directory.\n' >&2
+            return 1
+        fi
+
+        if [[ -d "$LEMMA_OMNI_DIR" ]]; then
+            find "$LEMMA_OMNI_DIR" -mindepth 1 -maxdepth 1 ! -name tools ! -name omnirc -exec rm -rf {} + || return 1
+            if [[ -d "$LEMMA_OMNI_DIR/tools" ]]; then
+                find "$LEMMA_OMNI_DIR/tools" -mindepth 1 -maxdepth 1 ! -name lemma -exec rm -rf {} + || return 1
+            fi
+        fi
+        _lemma_install
+    }
+
+    _lemma_tool_source() {
+        local source="${LEMMA_TOOL_SOURCE:-}"
+        if [[ -z "$source" ]]; then
+            if [[ -f "$LEMMA_ROOT/../cli/init" ]]; then
+                source="$LEMMA_ROOT/../cli"
+            else
+                source="https://github.com/lemmagrp/cli.git"
+            fi
+        fi
+        printf '%s\n' "$source"
+    }
+
+    _lemma_update_self() {
+        local tool_dir="$LEMMA_OMNI_DIR/tools/lemma"
+        local source
+        source="$(_lemma_tool_source)"
+
+        if [[ -e "$tool_dir/.git" ]]; then
+            printf 'log: updating lemma tool...\n'
+            git -C "$tool_dir" pull --ff-only || return 1
+        else
+            printf 'log: installing lemma tool from %s...\n' "$source"
+            if [[ -e "$tool_dir" || -L "$tool_dir" ]]; then
+                rm -rf "$tool_dir" || return 1
+            fi
+            mkdir -p "$LEMMA_OMNI_DIR/tools" || return 1
+            if [[ -d "$source" ]]; then
+                ln -sfn "$source" "$tool_dir" || return 1
+            else
+                git clone --depth 1 "$source" "$tool_dir" || return 1
+            fi
+        fi
+
+        if [[ ! -f "$tool_dir/init" ]]; then
+            printf 'error: could not find %s/init\n' "$tool_dir" >&2
+            return 1
+        fi
+    }
+
+    _lemma_update() {
+        local all=0
+        while (( $# > 0 )); do
+            case "$1" in
+                -a|--all) all=1 ;;
+                -h|--help) _lemma_help update; return 0 ;;
+                *)
+                    printf "error: unknown update option '%s'.\n" "$1" >&2
+                    return 1 ;;
+            esac
+            shift
+        done
+
+        if ! command -v git >/dev/null 2>&1; then
+            printf 'error: missing git!\n' >&2
+            return 1
+        fi
+
+        _lemma_update_self || return 1
+
+        if (( all == 1 )); then
+            _lemma_reinstall || return 1
+            printf 'done: lemma and its dependencies have been updated.\n'
+        else
+            printf 'done: lemma has been updated.\n'
+        fi
+    }
+
+    _lemma_uninstall() {
+        case "${1:-}" in
+            "") ;;
+            -h|--help) _lemma_help uninstall; return 0 ;;
+            *)
+                printf "error: unknown uninstall option '%s'.\n" "$1" >&2
+                return 1
+                ;;
+        esac
+
+        if [[ -z "$LEMMA_OMNI_DIR" || "$LEMMA_OMNI_DIR" == "/" ]]; then
+            printf 'error: refusing to remove an invalid omni directory.\n' >&2
+            return 1
+        fi
+
+        if [[ -d "$LEMMA_OMNI_DIR" ]]; then
+            rm -rf "$LEMMA_OMNI_DIR" || return 1
+            printf 'removed %s\n' "$LEMMA_OMNI_DIR"
+        else
+            printf 'log: %s not found.\n' "$LEMMA_OMNI_DIR"
+        fi
+
+        local rc="${BASHRC:-${HOME:?HOME is not set}/.bashrc}"
+        if [[ -f "$rc" ]] && grep -qF '# >>> lemma >>>' "$rc"; then
+            local tmp
+            tmp="$(mktemp "${rc}.lemma.XXXXXX")" || return 1
+            if ! awk -v begin='# >>> lemma >>>' -v end='# <<< lemma <<<' '
+                $0 == begin { skip = 1; next }
+                $0 == end   { skip = 0; next }
+                !skip       { print }
+            ' "$rc" > "$tmp"; then
+                rm -f "$tmp"
+                return 1
+            fi
+            cat "$tmp" > "$rc"
+            rm -f "$tmp"
+            printf 'done: removed the lemma loader from %s\n' "$rc"
+        else
+            printf 'log: no lemma loader found in %s\n' "$rc"
+        fi
+
+        printf 'done: lemma has been uninstalled.\n'
+        printf 'note: content/, dist/ and .cache/ were kept.\n'
+    }
+
+    _lemma_build() {
+        _lemma_require_omni || return 1
+
+        local conf="$LEMMA_CACHE_DIR/build/omnirc"
+        _lemma_prep_conf "$LEMMA_OMNIRC" "$conf" "$LEMMA_DIST_DIR" || return 1
+
+        export OMNI="$LEMMA_OMNI_DIR"
+        export OMNIRC="$conf"
+        rm -f "$LEMMA_OMNI_DIR/.init.cache"
+        source "$LEMMA_OMNI/init" || return 1
+        rm -f "$LEMMA_OMNI_DIR/.init.cache"
+
+        printf 'Running native wiki build for %s...\n' "$LEMMA_WIKI"
+        omni --conf "$conf" tools call wiki build "$LEMMA_WIKI" --cache "$LEMMA_CACHE_DIR" --provider omni
+    }
+
+    _lemma_rebuild() {
+        if [[ -d "$LEMMA_DIST_DIR" ]]; then
+            rm -rf "$LEMMA_DIST_DIR" || return 1
+        fi
+        _lemma_build "$@"
+    }
+
+    _lemma_serve() {
+        local watch=0 port="${SERVE_PORT:-8080}" open="" jobs=""
+        while (( $# > 0 )); do
+            case "$1" in
+                -w|--watch) watch=1; shift ;;
+                -p|--port)
+                    if [[ -z "${2:-}" ]]; then
+                        printf 'error: %s requires a port.\n' "$1" >&2
+                        return 1
+                    fi
+                    port="$2"; shift 2 ;;
+                --port=*) port="${1#*=}"; shift ;;
+                -o|--open) open=1; shift ;;
+                --no-open) open=0; shift ;;
+                -j|--jobs)
+                    if [[ -z "${2:-}" ]]; then
+                        printf 'error: %s requires a number.\n' "$1" >&2
+                        return 1
+                    fi
+                    jobs="$2"; shift 2 ;;
+                --jobs=*) jobs="${1#*=}"; shift ;;
+                -h|--help) _lemma_usage; return 0 ;;
+                *)
+                    printf "error: unknown serve option '%s'.\n" "$1" >&2
+                    return 1 ;;
+            esac
+        done
+
+        if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+            printf "error: invalid port '%s'.\n" "$port" >&2
+            return 1
+        fi
+        if [[ -n "$jobs" ]] && ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+            printf "error: invalid jobs '%s'.\n" "$jobs" >&2
+            return 1
+        fi
+        if [[ -z "$open" ]]; then
+            open=$watch
+            [[ "${SERVE_OPEN:-1}" == "0" ]] && open=0
+        fi
+
+        _lemma_require_omni || return 1
+        if (( watch == 0 )) && [[ ! -d "$LEMMA_DIST_DIR" ]]; then
+            printf '%s not found. Try `lemma build`\n' "$LEMMA_DIST_DIR" >&2
+            return 1
+        fi
+
+        local dist="$LEMMA_DIST_DIR" conf="$LEMMA_CACHE_DIR/serve/omnirc"
+        if (( watch == 1 )); then
+            dist="$LEMMA_WATCH_DIR"
+            conf="$LEMMA_WATCH_CACHE_DIR/omnirc"
+        fi
+        _lemma_prep_conf "$LEMMA_OMNIRC" "$conf" "$dist" || return 1
+
+        export OMNI="$LEMMA_OMNI_DIR"
+        export OMNIRC="$conf"
+        rm -f "$LEMMA_OMNI_DIR/.init.cache"
+        source "$LEMMA_OMNI/init" || return 1
+        rm -f "$LEMMA_OMNI_DIR/.init.cache"
+        if ! omni --conf "$conf" tools call wiki ls --provider omni > /dev/null; then
+            printf "error: tool 'wiki' not found. Try 'lemma install'.\n" >&2
+            return 1
+        fi
+
+        local -a srv_args
+        if (( watch == 1 )); then
+            mkdir -p "$LEMMA_WATCH_DIR" "$LEMMA_WATCH_CACHE_DIR" || return 1
+            local lock="$LEMMA_WATCH_CACHE_DIR/serve.pid"
+            if [[ -f "$lock" ]]; then
+                local old_pid=""
+                read -r old_pid < "$lock" || true
+                if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+                    printf "error: another 'lemma serve --watch' is running (pid %s). Stop it first.\n" "$old_pid" >&2
+                    return 1
+                fi
+            fi
+            printf '%s\n' "$BASHPID" > "$lock" || return 1
+            trap 'rm -f "$lock"' EXIT
+            trap 'exit 130' INT TERM
+
+            srv_args=(--watch --port "$port" --dist "$LEMMA_WATCH_DIR" --cache "$LEMMA_WATCH_CACHE_DIR")
+            [[ -n "$jobs" ]] && srv_args+=(--jobs "$jobs")
+            (( open == 1 )) && srv_args+=(--open)
+            omni --conf "$conf" tools call wiki serve "$LEMMA_WIKI" "${srv_args[@]}" --provider omni
+        else
+            srv_args=(--port "$port")
+            [[ -n "$jobs" ]] && srv_args+=(--jobs "$jobs")
+            (( open == 1 )) && srv_args+=(--open)
+            omni --conf "$conf" tools call wiki serve "$LEMMA_WIKI" "${srv_args[@]}" --provider omni
+        fi
+    }
+
+    _lemma_publish() {
+        if [[ ! -d "$LEMMA_DIST_DIR" ]]; then
+            printf '%s not found. Try `lemma build`\n' "$LEMMA_DIST_DIR" >&2
+            return 1
+        fi
+        _lemma_require_publish_env || return 1
+        if ! command -v curl >/dev/null 2>&1; then
+            printf 'error: missing curl!\n' >&2
+            return 1
+        fi
+
+        printf 'Publishing %s to %s/%s...\n' "$LEMMA_DIST_DIR" "$LEMMA_MGC_BUCKET" "$LEMMA_MGC_DEST_DIR"
+        mkdir -p "$LEMMA_CACHE_DIR" || return 1
+        [[ -f "$LEMMA_CACHE_SYNC_FILE" ]] || : > "$LEMMA_CACHE_SYNC_FILE"
+        cp "$LEMMA_CACHE_SYNC_FILE" "$LEMMA_CACHE_SYNC_FILE.old" 2>/dev/null || true
+        : > "$LEMMA_CACHE_SYNC_FILE.new"
+
+        local file s3_key hash old_hash ctype http_code
+        while IFS= read -r file; do
+            s3_key="${file#"$LEMMA_DIST_DIR"/}"
+            hash="$(cksum "$file" | awk '{print $1 "_" $2}')"
+            old_hash="$(awk -v k="$s3_key" '$2 == k {print $1}' "$LEMMA_CACHE_SYNC_FILE")"
+            if [[ "$hash" == "$old_hash" ]]; then
+                printf 'skipping %s (unmodified)...\n' "$s3_key"
+                printf '%s %s\n' "$hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
+                continue
+            fi
+
+            case "$file" in
+                *.html) ctype="text/html" ;;
+                *.css)  ctype="text/css" ;;
+                *.js)   ctype="application/javascript" ;;
+                *.json) ctype="application/json" ;;
+                *.png)  ctype="image/png" ;;
+                *.jpg|*.jpeg) ctype="image/jpeg" ;;
+                *.svg)  ctype="image/svg+xml" ;;
+                *)
+                    if command -v file >/dev/null 2>&1; then
+                        ctype="$(file -b --mime-type "$file")"
+                    else
+                        ctype="application/octet-stream"
+                    fi
+                    ;;
+            esac
+
+            printf 'sending %s (Content-Type: %s)...\n' "$s3_key" "$ctype"
+            http_code="$(curl -s -o /dev/null -w "%{http_code}" --user "$MGC_OS_ACCESS_ID:$MGC_OS_ACCESS_SECRET" \
+                --aws-sigv4 "aws:amz:$LEMMA_MGC_REGION:s3" \
+                -H "x-amz-acl: public-read" \
+                -H "Content-Type: $ctype" \
+                -T "$file" \
+                "$LEMMA_MGC_ENDPOINT/$LEMMA_MGC_BUCKET/$LEMMA_MGC_DEST_DIR/$s3_key")"
+
+            if [[ "$http_code" -eq 200 || "$http_code" -eq 204 || "$http_code" -eq 201 ]]; then
+                printf '%s %s\n' "$hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
+            else
+                printf 'error: failed to upload %s (HTTP %s)\n' "$s3_key" "$http_code" >&2
+                if [[ -n "$old_hash" ]]; then
+                    printf '%s %s\n' "$old_hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
+                fi
+            fi
+        done < <(find "$LEMMA_DIST_DIR" -type f -not -path "*/.cache/*" | sort)
+
+        mv "$LEMMA_CACHE_SYNC_FILE.new" "$LEMMA_CACHE_SYNC_FILE"
+    }
+
+    _lemma_sync() {
+        _lemma_publish "$@" || return 1
+
+        printf 'Syncing: checking for deleted files in %s...\n' "$LEMMA_DIST_DIR"
+        if [[ -f "$LEMMA_CACHE_SYNC_FILE.old" ]]; then
+            local old_hash old_key
+            while read -r old_hash old_key; do
+                [[ -n "${old_key:-}" ]] || continue
+                if ! awk -v k="$old_key" '$2 == k {f=1} END {exit !f}' "$LEMMA_CACHE_SYNC_FILE"; then
+                    printf 'deleting %s from remote...\n' "$old_key"
+                    curl -s -o /dev/null -w "deleted $old_key (HTTP %{http_code})\n" \
+                        --user "$MGC_OS_ACCESS_ID:$MGC_OS_ACCESS_SECRET" \
+                        --aws-sigv4 "aws:amz:$LEMMA_MGC_REGION:s3" \
+                        -X DELETE \
+                        "$LEMMA_MGC_ENDPOINT/$LEMMA_MGC_BUCKET/$LEMMA_MGC_DEST_DIR/$old_key"
+                fi
+            done < "$LEMMA_CACHE_SYNC_FILE.old"
+        fi
+    }
+}

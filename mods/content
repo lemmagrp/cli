@@ -1,0 +1,452 @@
+#! /bin/bash
+
+__content__() {
+
+    _lemma_usage_move() {
+        printf 'Usage: lemma move <up|down> <step> [-f|--from <y>] [-t|--to <z>] | [<file>]\n' >&2
+    }
+
+    _lemma_move() {
+        if (( $# < 2 )); then
+            _lemma_usage_move
+            return 1
+        fi
+
+        local dir="$1"
+        local step="$2"
+        shift 2
+
+        if [[ "$dir" != "up" && "$dir" != "down" ]]; then
+            echo "Error: First argument after 'move' must be 'up' or 'down'."
+            return 1
+        fi
+
+        if ! [[ "$step" =~ ^[0-9]+$ ]]; then
+            echo "Error: Second argument (<step>) must be a positive integer."
+            return 1
+        fi
+
+        local from=""
+        local to=""
+        local single_file=""
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -f|--from)
+                    from=$((10#$2))
+                    shift 2
+                    ;;
+                -t|--to)
+                    to=$((10#$2))
+                    shift 2
+                    ;;
+                *)
+                    single_file="$1"
+                    shift
+                    ;;
+            esac
+        done
+
+        _lemma_mv() {
+            local f="$1"
+            if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
+                local num_str="${BASH_REMATCH[1]}"
+                local rest="${BASH_REMATCH[2]}"
+                local pad_len=${#num_str}
+                local num=$((10#$num_str))
+                local new_num
+
+                if [[ "$dir" == "up" ]]; then
+                    new_num=$((num + step))
+                else
+                    new_num=$((num - step))
+                    if (( new_num < 0 )); then
+                        echo "Warning: Skipping '$f' (resulting number $new_num would be negative)."
+                        return 1
+                    fi
+                fi
+
+                local new_name
+                new_name=$(printf "%0*d.%s" "$pad_len" "$new_num" "$rest")
+
+                if [[ "$f" != "$new_name" ]]; then
+                    if [[ -e "$new_name" ]]; then
+                        echo "Error: Target '$new_name' already exists! Aborting move for '$f'."
+                        return 1
+                    fi
+                    mv -v -- "$f" "$new_name"
+                fi
+            else
+                echo "Error: '$f' does not match the '<number>.<name>' pattern."
+                return 1
+            fi
+        }
+
+        if [[ -n "$single_file" ]]; then
+            if [[ ! -e "$single_file" ]]; then
+                echo "Error: File '$single_file' not found."
+                return 1
+            fi
+            _lemma_mv "$single_file"
+            return $?
+        fi
+
+        local files=()
+        local min=""
+        local max=""
+
+        shopt -s nullglob
+        for f in [0-9]*.*; do
+            if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
+                local num=$((10#${BASH_REMATCH[1]}))
+                files+=("$f")
+                if [[ -z "$min" ]] || (( num < min )); then min=$num; fi
+                if [[ -z "$max" ]] || (( num > max )); then max=$num; fi
+            fi
+        done
+        shopt -u nullglob
+
+        if [[ ${#files[@]} -eq 0 ]]; then
+            echo "No matching numbered files found in the current directory."
+            return 0
+        fi
+
+        [[ -z "$from" ]] && from=$min
+        [[ -z "$to" ]] && to=$max
+
+        if (( from > to )); then
+            echo "Error: --from ($from) cannot be greater than --to ($to)."
+            return 1
+        fi
+
+        local target_files=()
+        for f in "${files[@]}"; do
+            if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
+                local num=$((10#${BASH_REMATCH[1]}))
+                if (( num >= from && num <= to )); then
+                    target_files+=("$f")
+                fi
+            fi
+        done
+
+        if [[ ${#target_files[@]} -eq 0 ]]; then
+            echo "No files found in range $from to $to."
+            return 0
+        fi
+
+        local sorted_files=()
+        if [[ "$dir" == "up" ]]; then
+            IFS=$'\n' sorted_files=($(printf "%s\n" "${target_files[@]}" | sort -t. -k1,1nr))
+        else
+            IFS=$'\n' sorted_files=($(printf "%s\n" "${target_files[@]}" | sort -t. -k1,1n))
+        fi
+        unset IFS
+
+        for f in "${sorted_files[@]}"; do
+            _lemma_mv "$f"
+        done
+    }
+
+    _lemma_check() {
+        local mode="$1"
+        shift 2>/dev/null || {
+            echo "Usage: lemma check <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+            return 1
+        }
+
+        case "$mode" in
+            links|code|diagram|index|syntax|all) ;;
+            *)
+                echo "Error: Unknown check subcommand '$mode'. Expected: links, code, diagram, index, syntax, or all."
+                echo "Usage: lemma check <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+                return 1
+                ;;
+        esac
+
+        local target_path=""
+        local max_len=30
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --max)
+                    if [[ -z "${2:-}" ]] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+                        echo "Error: --max requires a non-negative integer."
+                        return 1
+                    fi
+                    max_len="$2"
+                    shift 2
+                    ;;
+                *)
+                    if [[ -z "$target_path" ]]; then
+                        target_path="$1"
+                    else
+                        echo "Error: Unexpected argument '$1'."
+                        return 1
+                    fi
+                    shift
+                    ;;
+            esac
+        done
+
+        [[ -z "$target_path" ]] && target_path="."
+
+        if [[ ! -e "$target_path" ]]; then
+            echo "Error: Path '$target_path' not found."
+            return 1
+        fi
+
+        _lemma_core check "$mode" "$target_path" "$max_len"
+    }
+
+    _lemma_fix_index() {
+        local target_path="$1"
+
+        _lemma_core fix-index "$target_path"
+    }
+
+    _lemma_fix_syntax() {
+        local target_path="$1"
+
+        _lemma_core fix-syntax "$target_path"
+    }
+
+    _lemma_find_free_models() {
+        local models_raw
+        models_raw=$(opencode models 2>/dev/null || true)
+        [[ -z "$models_raw" ]] && return 0
+
+        printf %s "$models_raw" | _lemma_core free-models
+    }
+
+    _lemma_run_opencode() {
+        local prompt_text="$1"
+
+        if [[ -z "${prompt_text//[:space:]/}" ]]; then
+            echo "Error: Generated prompt is empty."
+            return 1
+        fi
+
+        local candidates=()
+        if [[ -n "${LEMMA_OPENCODE_MODEL:-}" ]]; then
+            candidates+=("$LEMMA_OPENCODE_MODEL")
+        else
+            mapfile -t discovered_free < <(_lemma_find_free_models)
+            if (( ${#discovered_free[@]} > 0 )); then
+                candidates+=("${discovered_free[@]}")
+            fi
+            candidates+=("")
+        fi
+
+        local m rc=1
+        for m in "${candidates[@]}"; do
+            if [[ -n "$m" ]]; then
+                echo "Trying opencode model: $m"
+                opencode run -m "$m" "$prompt_text"
+                rc=$?
+            else
+                echo "Trying default opencode model"
+                opencode run "$prompt_text"
+                rc=$?
+            fi
+
+            if (( rc == 0 )); then
+                return 0
+            fi
+            if (( rc == 130 || rc == 143 )); then
+                echo "Interrupted."
+                return "$rc"
+            fi
+        done
+
+        return "$rc"
+    }
+
+    _lemma_fix_code() {
+        local target_path="$1"
+        local max_len="$2"
+
+        # Passo 1: Conversao deterministica APENAS para linhas que ja sao uma expressao isolada
+        _lemma_core fix-code "$target_path" "$max_len"
+
+        # Passo 2: Reescrita gramatical limpa via opencode para expressoes no meio de frases
+        local check_out_file check_out rc_check=0
+        check_out_file=$(mktemp)
+
+        _lemma_check code "$target_path" --max "$max_len" >"$check_out_file" 2>&1 || rc_check=$?
+        check_out=$(cat "$check_out_file")
+        echo "$check_out"
+
+        if (( rc_check == 0 )); then
+            rm -f "$check_out_file"
+            return 0
+        fi
+
+        if ! command -v opencode >/dev/null 2>&1; then
+            rm -f "$check_out_file"
+            echo "Error: 'opencode' not found in PATH to rewrite mid-sentence inline code."
+            return 1
+        fi
+
+        local prompt_file
+        prompt_file=$(mktemp)
+
+        _lemma_core prompt-code "$target_path" "$max_len" "$check_out_file" "$prompt_file"
+
+        rm -f "$check_out_file"
+
+        local prompt_text
+        prompt_text=$(cat "$prompt_file")
+        rm -f "$prompt_file"
+
+        _lemma_run_opencode "$prompt_text"
+        return $?
+    }
+
+    _lemma_fix_links() {
+        local target_path="$1"
+        local check_out_file check_out rc_check=0
+        check_out_file=$(mktemp)
+
+        _lemma_check links "$target_path" >"$check_out_file" 2>&1 || rc_check=$?
+        check_out=$(cat "$check_out_file")
+        echo "$check_out"
+
+        if (( rc_check == 0 )); then
+            rm -f "$check_out_file"
+            return 0
+        fi
+
+        if ! command -v opencode >/dev/null 2>&1; then
+            rm -f "$check_out_file"
+            echo "Error: 'opencode' not found in PATH to infer link fixes."
+            return 1
+        fi
+
+        local prompt_file
+        prompt_file=$(mktemp)
+
+        _lemma_core prompt-links "$target_path" "$check_out_file" "$prompt_file"
+
+        rm -f "$check_out_file"
+
+        local prompt_text
+        prompt_text=$(cat "$prompt_file")
+        rm -f "$prompt_file"
+
+        _lemma_run_opencode "$prompt_text"
+        return $?
+    }
+
+    _lemma_fix_diagram() {
+        local target_path="$1"
+
+        _lemma_core fix-diagram "$target_path"
+
+        local check_out_file check_out
+        check_out_file=$(mktemp)
+
+        _lemma_check diagram "$target_path" >"$check_out_file" 2>&1 || true
+        check_out=$(cat "$check_out_file")
+        echo "$check_out"
+
+        if grep -q "^Diagrams needing fixes: 0$" "$check_out_file" && grep -q "^Inline code candidates for a diagram: 0$" "$check_out_file"; then
+            rm -f "$check_out_file"
+            return 0
+        fi
+
+        if ! command -v opencode >/dev/null 2>&1; then
+            rm -f "$check_out_file"
+            echo "Error: 'opencode' not found in PATH to generate/fix diagrams."
+            return 1
+        fi
+
+        local prompt_file
+        prompt_file=$(mktemp)
+
+        _lemma_core prompt-diagram "$target_path" "$check_out_file" "$prompt_file"
+
+        rm -f "$check_out_file"
+
+        local prompt_text
+        prompt_text=$(cat "$prompt_file")
+        rm -f "$prompt_file"
+
+        _lemma_run_opencode "$prompt_text"
+        return $?
+    }
+
+    _lemma_fix() {
+        local mode="$1"
+        shift 2>/dev/null || {
+            echo "Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+            return 1
+        }
+
+        case "$mode" in
+            links|code|diagram|index|syntax|all) ;;
+            *)
+                echo "Error: Unknown fix subcommand '$mode'. Expected: links, code, diagram, index, syntax, or all."
+                echo "Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+                return 1
+                ;;
+        esac
+
+        local target_path=""
+        local max_len=30
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --max)
+                    if [[ -z "${2:-}" ]] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+                        echo "Error: --max requires a non-negative integer."
+                        return 1
+                    fi
+                    max_len="$2"
+                    shift 2
+                    ;;
+                *)
+                    if [[ -z "$target_path" ]]; then
+                        target_path="$1"
+                    else
+                        echo "Error: Unexpected argument '$1'."
+                        return 1
+                    fi
+                    shift
+                    ;;
+            esac
+        done
+
+        [[ -z "$target_path" ]] && target_path="."
+
+        if [[ ! -e "$target_path" ]]; then
+            echo "Error: Path '$target_path' not found."
+            return 1
+        fi
+
+        case "$mode" in
+            index)
+                _lemma_fix_index "$target_path"
+                ;;
+            syntax)
+                _lemma_fix_syntax "$target_path"
+                ;;
+            code)
+                _lemma_fix_code "$target_path" "$max_len"
+                ;;
+            links)
+                _lemma_fix_links "$target_path"
+                ;;
+            diagram)
+                _lemma_fix_diagram "$target_path"
+                ;;
+            all)
+                _lemma_fix_index "$target_path"
+                _lemma_fix_syntax "$target_path"
+                _lemma_fix_code "$target_path" "$max_len"
+                _lemma_fix_links "$target_path"
+                _lemma_fix_diagram "$target_path"
+                ;;
+        esac
+    }
+
+}

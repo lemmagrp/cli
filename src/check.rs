@@ -1,0 +1,705 @@
+use crate::model::*;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn list_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    fn rec(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.push(path.clone());
+                rec(&path, out);
+            }
+        }
+    }
+    out.push(root.to_path_buf());
+    rec(root, &mut out);
+    out.sort();
+    out
+}
+
+fn has_directory_content(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            return true;
+        }
+        if path.is_file()
+            && path.extension().map(|e| e == "wiki").unwrap_or(false)
+            && path.file_name().map(|n| n != "index.wiki").unwrap_or(true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn leading_number_prefix(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i] == b'.' {
+        Some(name[..i].to_string())
+    } else {
+        None
+    }
+}
+
+fn def_key(block: &[Line<'_>]) -> Option<(String, String)> {
+    let ctx = field_match(block, "__context__", false)?.value;
+    let term = field_match(block, "term", false)?.value;
+    Some((norm_ctx(&ctx), norm_slug(&term)))
+}
+
+fn is_field_line(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+    {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i < bytes.len() && bytes[i] == b':'
+}
+
+fn list_marker_before_block(line: &str) -> Option<String> {
+    let m = marker_line(line);
+    let rest = m.rest;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'*') {
+        i += 1;
+    } else {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    let tail = rest[i..].trim_start();
+    let after = tail.strip_prefix("{{")?;
+    let end = after.find("}}")?;
+    if !after[end + 2..].trim().is_empty() {
+        return None;
+    }
+    let inner = after[..end].trim();
+    inner
+        .strip_prefix("block.")
+        .map(|s| s.to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+fn parse_node(rest: &str) -> Option<(String, i64, i64, String)> {
+    let body = rest.strip_prefix("node:")?;
+    let parts: Vec<&str> = body.split(',').map(|p| p.trim()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    if parts[0].is_empty()
+        || !parts[0]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let x = parts[1].parse::<i64>().ok()?;
+    let y = parts[2].parse::<i64>().ok()?;
+    let tail = if parts.len() > 3 {
+        parts[3..].join(", ")
+    } else {
+        String::new()
+    };
+    Some((parts[0].to_string(), x, y, tail))
+}
+
+fn parse_arrow(rest: &str) -> Option<(String, String, String)> {
+    let body = rest.strip_prefix("arrow:")?;
+    let parts: Vec<&str> = body.split(',').map(|p| p.trim()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    for p in &parts[..3] {
+        if p.is_empty()
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+    }
+    Some((
+        parts[0].to_string(),
+        parts[1].to_string(),
+        parts[2].to_string(),
+    ))
+}
+
+pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
+    let target = canonical(target);
+    let is_single_file = target.is_file();
+    let check_root = if is_single_file {
+        target.parent().unwrap_or(&target).to_path_buf()
+    } else {
+        target.clone()
+    };
+    let content_root = find_content_root(&target);
+    let defs_root = find_defs_root(&target);
+    let wikis = target_wikis(&target, is_single_file);
+
+    let mut broken_refs: Vec<(String, usize, String, String)> = Vec::new();
+    let mut index_issues: Vec<(String, usize, String)> = Vec::new();
+    let mut syntax_issues: Vec<(String, usize, String)> = Vec::new();
+    let mut long_inline_exprs: Vec<(String, usize, usize, String)> = Vec::new();
+    let mut diagram_issues: Vec<(String, usize, String)> = Vec::new();
+    let mut diagram_candidates: Vec<(String, usize, String)> = Vec::new();
+
+    println!("Check mode: {} | Target: {}", mode, target.display());
+
+    if mode == "links" || mode == "all" {
+        let mut defs_set: HashSet<(String, String)> = HashSet::new();
+        let mut diags_set: HashSet<(String, String)> = HashSet::new();
+        let catalog_dir = if is_single_file {
+            find_catalog_root(&target)
+        } else {
+            check_root.clone()
+        };
+
+        for wf in walk_wikis(&catalog_dir) {
+            let txt = read_text(&wf);
+            let ls = lines(&txt);
+            for span in find_def_blocks(&txt) {
+                let block = &ls[span.start_line..=span.end_line];
+                if let Some(key) = def_key(block) {
+                    defs_set.insert(key);
+                }
+            }
+            for span in find_optional_marked_blocks(&txt, "diagram") {
+                let block = &ls[span.start_line..=span.end_line];
+                let Some(ctx) = field_match(block, "__context__", true) else {
+                    continue;
+                };
+                let Some(id) = field_match(block, "__id__", true) else {
+                    continue;
+                };
+                diags_set.insert((norm_ctx(&ctx.value), norm_slug(&id.value)));
+            }
+        }
+
+        for wf in &wikis {
+            let rel = display_path(wf, &check_root, &target, is_single_file);
+            let txt = read_text(wf);
+            for (idx, line) in lines(&txt).iter().enumerate() {
+                let mut pos = 0usize;
+                while let Some(rel_pos) = line.text[pos..].find("{{") {
+                    let start = pos + rel_pos;
+                    let after = start + 2;
+                    let Some(rel_end) = line.text[after..].find("}}") else {
+                        break;
+                    };
+                    let end = after + rel_end;
+                    let inner = &line.text[after..end];
+                    let kind = if inner.starts_with("def:") {
+                        Some("def")
+                    } else if inner.starts_with("diagram:") {
+                        Some("diagram")
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind {
+                        let rest = &inner[kind.len() + 1..];
+                        if let Some(colon) = rest.find(':') {
+                            let target_ref = rest[..colon].trim();
+                            if !target_ref.contains('.') {
+                                broken_refs.push((
+                                    rel.clone(),
+                                    idx + 1,
+                                    kind.to_string(),
+                                    target_ref.to_string(),
+                                ));
+                            } else if let Some(dot) = target_ref.find('.') {
+                                let c = &target_ref[..dot];
+                                let s = &target_ref[dot + 1..];
+                                let key = (norm_ctx(c), norm_slug(s));
+                                if (kind == "def" && !defs_set.contains(&key))
+                                    || (kind == "diagram" && !diags_set.contains(&key))
+                                {
+                                    broken_refs.push((
+                                        rel.clone(),
+                                        idx + 1,
+                                        kind.to_string(),
+                                        target_ref.to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    pos = end + 2;
+                }
+            }
+        }
+
+        println!("Broken references: {}", broken_refs.len());
+        for (rel, lno, kind, tgt) in &broken_refs {
+            println!(
+                "  [ref]    {}:{} -> {}{}:{}:...{}",
+                rel, lno, "{{", kind, tgt, "}}"
+            );
+        }
+    }
+
+    if mode == "index" || mode == "all" {
+        let dirs_to_scan: Vec<PathBuf> = if is_single_file {
+            if target
+                .file_name()
+                .map(|n| n == "index.wiki")
+                .unwrap_or(false)
+            {
+                vec![target.parent().unwrap_or(&target).to_path_buf()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            list_dirs(&check_root)
+        };
+
+        for sub in dirs_to_scan {
+            if !has_directory_content(&sub) {
+                continue;
+            }
+            let idx_file = sub.join("index.wiki");
+            let disp = display_path(&idx_file, &check_root, &target, is_single_file);
+            if !idx_file.exists() {
+                index_issues.push((disp, 0, "missing index.wiki".to_string()));
+                continue;
+            }
+            let idx_txt = read_text(&idx_file);
+            if find_globals_blocks(&idx_txt).is_empty() {
+                index_issues.push((disp.clone(), 1, "missing {{ block.globals }}".to_string()));
+            }
+            let in_defs = defs_root
+                .as_ref()
+                .map(|r| sub == *r || sub.starts_with(r))
+                .unwrap_or(false);
+            let exp_root = expected_index_root(
+                &sub,
+                content_root.as_deref(),
+                defs_root.as_deref(),
+                &check_root,
+            );
+            let count_matches = find_root_directives(&idx_txt, "count.block.def");
+            let list_matches = find_root_directives(&idx_txt, "list.block.def");
+            if in_defs {
+                if count_matches.is_empty() {
+                    index_issues.push((
+                        disp.clone(),
+                        1,
+                        format!("missing count.block.def (expected root={})", exp_root),
+                    ));
+                }
+                if list_matches.is_empty() {
+                    index_issues.push((
+                        disp.clone(),
+                        1,
+                        format!("missing list.block.def (expected root={})", exp_root),
+                    ));
+                }
+            }
+            for m in count_matches.iter().chain(list_matches.iter()) {
+                if m.value != exp_root {
+                    index_issues.push((
+                        disp.clone(),
+                        m.line,
+                        format!("stale root='{}' (expected '{}')", m.value, exp_root),
+                    ));
+                }
+            }
+        }
+
+        println!("Index issues: {}", index_issues.len());
+        for (disp, lno, msg) in &index_issues {
+            let loc = if *lno > 0 {
+                format!("{}:{}", disp, lno)
+            } else {
+                disp.clone()
+            };
+            println!("  [index]  {} -> {}", loc, msg);
+        }
+    }
+
+    if mode == "syntax" || mode == "all" {
+        let mut seen_defs: HashMap<(String, String), (String, usize)> = HashMap::new();
+
+        for wf in &wikis {
+            let rel = display_path(wf, &check_root, &target, is_single_file);
+            let raw = read_text(wf);
+            let ls = lines(&raw);
+
+            let mut stack: Vec<(String, usize, usize)> = Vec::new();
+            for (idx, line) in ls.iter().enumerate() {
+                if let Some(name) = list_marker_before_block(line.text) {
+                    syntax_issues.push((
+                        rel.clone(),
+                        idx + 1,
+                        format!(
+                            "invalid list marker before {{{{ block.{} }}}} (use ':: ' without '1.' or '-')",
+                            name
+                        ),
+                    ));
+                    continue;
+                }
+                let Some(tag) = parse_block_tag(line.text, false) else {
+                    continue;
+                };
+                if tag.name == "end" {
+                    if stack.is_empty() {
+                        syntax_issues.push((
+                            rel.clone(),
+                            idx + 1,
+                            "unmatched {{ block.end }}".to_string(),
+                        ));
+                    } else {
+                        let (open_type, open_indent, open_lno) = stack.pop().unwrap();
+                        if open_indent != tag.prefix_count {
+                            syntax_issues.push((
+                                rel.clone(),
+                                idx + 1,
+                                format!(
+                                    "indentation mismatch on {{ block.end }} for block.{} opened at line {}",
+                                    open_type, open_lno
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    stack.push((tag.name, tag.prefix_count, idx + 1));
+                }
+            }
+            for (open_type, _, open_lno) in stack {
+                syntax_issues.push((
+                    rel.clone(),
+                    open_lno,
+                    format!("unclosed {{{{ block.{} }}}}", open_type),
+                ));
+            }
+
+            let num_prefix = leading_number_prefix(
+                wf.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+                    .as_str(),
+            );
+            let globals = find_globals_blocks(&raw);
+            if wf.file_name().map(|n| n == "index.wiki").unwrap_or(false) {
+                if let Some(span) = globals.first() {
+                    let block = &ls[span.start_line..=span.end_line];
+                    match field_match(block, "weight", false) {
+                        None => syntax_issues.push((
+                            rel.clone(),
+                            span.start_line + 1,
+                            "missing :: weight: 000 in index.wiki block.globals".to_string(),
+                        )),
+                        Some(w) if w.value != "000" => syntax_issues.push((
+                            rel.clone(),
+                            span.start_line + w.line_idx + 1,
+                            format!("index.wiki weight is '{}' (expected '000')", w.value),
+                        )),
+                        _ => {}
+                    }
+                }
+            } else if let (Some(expected), Some(span)) = (num_prefix, globals.first()) {
+                let block = &ls[span.start_line..=span.end_line];
+                if let Some(w) = field_match(block, "weight", false) {
+                    if w.value != expected {
+                        syntax_issues.push((
+                            rel.clone(),
+                            span.start_line + w.line_idx + 1,
+                            format!(
+                                "weight '{}' does not match filename prefix '{}'",
+                                w.value, expected
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            let exp_ctx = expected_ctx_for_file(wf, defs_root.as_deref());
+            for span in find_def_blocks(&raw) {
+                let block = &ls[span.start_line..=span.end_line];
+                let ctx = field_match(block, "__context__", false);
+                let term = field_match(block, "term", false);
+                let idea = field_match(block, "idea", false);
+                let b_lno = span.start_line + 1;
+                if ctx.is_none() {
+                    syntax_issues.push((
+                        rel.clone(),
+                        b_lno,
+                        "block.def missing :: __context__:".to_string(),
+                    ));
+                }
+                if term.is_none() {
+                    syntax_issues.push((
+                        rel.clone(),
+                        b_lno,
+                        "block.def missing :: term:".to_string(),
+                    ));
+                }
+                if idea.is_none() {
+                    syntax_issues.push((
+                        rel.clone(),
+                        b_lno,
+                        "block.def missing :: idea:".to_string(),
+                    ));
+                }
+                if let (Some(ctx), Some(exp)) = (ctx.as_ref(), exp_ctx.as_ref()) {
+                    let actual = norm_ctx(&ctx.value);
+                    if &actual != exp {
+                        syntax_issues.push((
+                            rel.clone(),
+                            span.start_line + ctx.line_idx + 1,
+                            format!(
+                                "__context__ '{}' mismatches file path (expected '{}')",
+                                ctx.value, exp
+                            ),
+                        ));
+                    }
+                }
+                if let (Some(ctx), Some(term)) = (ctx.as_ref(), term.as_ref()) {
+                    let key = (norm_ctx(&ctx.value), norm_slug(&term.value));
+                    if let Some((prev_rel, prev_lno)) = seen_defs.get(&key) {
+                        syntax_issues.push((
+                            rel.clone(),
+                            b_lno,
+                            format!(
+                                "duplicate definition '{}.{}' (first at {}:{})",
+                                key.0, key.1, prev_rel, prev_lno
+                            ),
+                        ));
+                    } else {
+                        seen_defs.insert(key, (rel.clone(), b_lno));
+                    }
+                }
+            }
+        }
+
+        println!("Syntax issues: {}", syntax_issues.len());
+        for (rel, lno, msg) in &syntax_issues {
+            println!("  [syntax] {}:{} -> {}", rel, lno, msg);
+        }
+    }
+
+    if mode == "code" || mode == "all" {
+        for wf in &wikis {
+            if is_skipped_doc(wf, is_single_file) {
+                continue;
+            }
+            let rel = display_path(wf, &check_root, &target, is_single_file);
+            let raw = read_text(wf);
+            let ls = lines(&raw);
+            for span in find_def_blocks(&raw) {
+                let block = block_text(&ls, &span);
+                let b_start_line = span.start_line + 1;
+                let b_no_blocks = remove_nested_code_blocks(&block);
+                for (offset, bline) in b_no_blocks.lines().enumerate() {
+                    let cleaned = remove_inline_directives(bline);
+                    for expr in inline_code(&cleaned) {
+                        let length = expr.chars().count();
+                        if length > max_len {
+                            long_inline_exprs.push((
+                                rel.clone(),
+                                b_start_line + offset,
+                                length,
+                                expr,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        println!(
+            "Inline expressions > {} chars in definitions: {}",
+            max_len,
+            long_inline_exprs.len()
+        );
+        for (rel, lno, length, expr) in &long_inline_exprs {
+            println!("  [inline] {}:{} (len={}): `{}`", rel, lno, length, expr);
+        }
+    }
+
+    if mode == "diagram" || mode == "all" {
+        let mut seen_candidates: HashSet<(String, usize, String)> = HashSet::new();
+
+        for wf in &wikis {
+            if is_skipped_doc(wf, is_single_file) {
+                continue;
+            }
+            let rel = display_path(wf, &check_root, &target, is_single_file);
+            let txt = read_text(wf);
+            let ls = lines(&txt);
+            for span in find_def_blocks(&txt) {
+                let def_str = block_text(&ls, &span);
+                let def_start_line = span.start_line + 1;
+                let has_diag = def_str.contains(":: {{ block.diagram }}");
+                let def_lines = lines(&def_str);
+
+                for dspan in find_optional_marked_blocks(&def_str, "diagram") {
+                    let lno = def_start_line + dspan.start_line;
+                    let dblock = &def_lines[dspan.start_line..=dspan.end_line];
+                    let mc = field_match(dblock, "__context__", true);
+                    let mi = field_match(dblock, "__id__", true);
+                    let mcap = field_match(dblock, "caption", true);
+                    if mc.is_none() {
+                        diagram_issues.push((rel.clone(), lno, "missing __context__".to_string()));
+                    }
+                    if mi.is_none() {
+                        diagram_issues.push((rel.clone(), lno, "missing __id__".to_string()));
+                    }
+                    if mcap.is_none() {
+                        diagram_issues.push((rel.clone(), lno, "missing caption".to_string()));
+                    }
+
+                    let mut node_ids: HashSet<String> = HashSet::new();
+                    let mut negative = false;
+                    for line in dblock {
+                        let m = marker_line(line.text);
+                        if m.prefix_count == 0 {
+                            continue;
+                        }
+                        if let Some((id, x, y, _)) = parse_node(m.rest) {
+                            node_ids.insert(id.clone());
+                            if x < 0 || y < 0 {
+                                negative = true;
+                            }
+                        }
+                    }
+                    if negative {
+                        for line in dblock {
+                            let m = marker_line(line.text);
+                            if let Some((id, _, _, _)) = parse_node(m.rest) {
+                                diagram_issues.push((
+                                    rel.clone(),
+                                    lno,
+                                    format!("negative coordinate on node '{}'", id),
+                                ));
+                                break;
+                            }
+                        }
+                    }
+
+                    for line in dblock {
+                        let m = marker_line(line.text);
+                        if m.prefix_count == 0 {
+                            continue;
+                        }
+                        if let Some((_, src, dst)) = parse_arrow(m.rest) {
+                            if !node_ids.contains(&src) || !node_ids.contains(&dst) {
+                                diagram_issues.push((
+                                    rel.clone(),
+                                    lno,
+                                    format!("arrow references unknown node ({} -> {})", src, dst),
+                                ));
+                            }
+                            if !m.rest.contains("label=") {
+                                diagram_issues.push((
+                                    rel.clone(),
+                                    lno,
+                                    format!("arrow ({} -> {}) without label", src, dst),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if has_diag {
+                    continue;
+                }
+
+                let b_no_blocks = remove_nested_code_blocks(&def_str);
+                let mut in_details = false;
+                for (offset, bline) in b_no_blocks.lines().enumerate() {
+                    let stripped = bline.trim();
+                    let m = marker_line(stripped);
+                    let mut rest_line = "";
+                    if m.prefix_count == 1 && m.rest.starts_with("details:") {
+                        in_details = true;
+                        rest_line = m.rest["details:".len()..].trim_start();
+                    } else if m.prefix_count > 0 && is_field_line(m.rest) {
+                        in_details = false;
+                    } else {
+                        rest_line = bline;
+                    }
+                    if !in_details {
+                        continue;
+                    }
+                    let cleaned = remove_inline_directives(rest_line);
+                    for expr in inline_code(&cleaned) {
+                        let raw_expr = expr.trim();
+                        if raw_expr.chars().count() < 10 {
+                            continue;
+                        }
+                        for clause in split_top_level_clauses(raw_expr) {
+                            let cand = clause.trim_end_matches('.');
+                            if cand.chars().count() >= 10 && has_prop_diagram_pattern(cand) {
+                                let abs_lno = def_start_line + offset;
+                                let key = (rel.clone(), abs_lno, cand.to_string());
+                                if seen_candidates.insert(key) {
+                                    diagram_candidates.push((
+                                        rel.clone(),
+                                        abs_lno,
+                                        cand.to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        println!("Diagrams needing fixes: {}", diagram_issues.len());
+        for (rel, lno, issue) in &diagram_issues {
+            println!("  [diag-fix]  {}:{} -> {}", rel, lno, issue);
+        }
+        println!(
+            "Inline code candidates for a diagram: {}",
+            diagram_candidates.len()
+        );
+        for (rel, lno, expr) in &diagram_candidates {
+            println!("  [diag-cand] {}:{}: `{}`", rel, lno, expr);
+        }
+    }
+
+    let issues = !broken_refs.is_empty()
+        || !index_issues.is_empty()
+        || !syntax_issues.is_empty()
+        || !long_inline_exprs.is_empty()
+        || !diagram_issues.is_empty();
+    if issues {
+        1
+    } else {
+        0
+    }
+}

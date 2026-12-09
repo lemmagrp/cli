@@ -1,0 +1,145 @@
+#! /bin/bash
+
+__helper__() {
+    _lemma_find_root() {
+        local start="${LEMMA_PROJECT:-$PWD}" dir cur
+        dir="$(builtin cd -- "$start" >/dev/null 2>&1 && builtin pwd -P)" || dir="$PWD"
+
+        cur="$dir"
+        while :; do
+            if [[ -f "$cur/.lemma" ]] \
+                || [[ -d "$cur/content" && -d "$cur/src" ]] \
+                || [[ -d "$cur/.omni/tools/wiki" ]]; then
+                printf '%s\n' "$cur"
+                return 0
+            fi
+            [[ "$cur" == "/" ]] && break
+            cur="$(dirname -- "$cur")"
+        done
+        printf '%s\n' "$dir"
+    }
+
+    _lemma_configure() {
+        LEMMA_ROOT="$(_lemma_find_root)"
+        LEMMA_ENV="${LEMMA_ENV:-lemma}"
+        LEMMA_WIKI="${LEMMA_WIKI:-lemma}"
+        LEMMA_WIKI_DOMAIN="${WIKI_DOMAIN:-lemmagrp.com}"
+        LEMMA_MGC_BUCKET="${MGC_BUCKET:-lemma}"
+        LEMMA_MGC_DEST_DIR="${MGC_DEST_DIR:-lemmagrp.com}"
+        LEMMA_MGC_REGION="${MGC_REGION:-br-se1}"
+
+        LEMMA_OMNI_DIR="$LEMMA_ROOT/.omni"
+        LEMMA_OMNI="$LEMMA_OMNI_DIR/omni"
+        LEMMA_WIKI_TOOL="$LEMMA_OMNI_DIR/tools/wiki"
+        LEMMA_OMNIRC="$LEMMA_OMNI_DIR/omnirc"
+        LEMMA_SRC_DIR="$LEMMA_ROOT/content"
+        LEMMA_DIST_DIR="$LEMMA_ROOT/dist"
+        LEMMA_TEMPLATE_DIR="$LEMMA_ROOT/src/templates"
+        LEMMA_STATIC_DIR="$LEMMA_ROOT/src/static"
+        LEMMA_ASSETS_DIR="$LEMMA_ROOT/src/assets"
+        LEMMA_CACHE_DIR="$LEMMA_ROOT/.cache"
+        LEMMA_CACHE_SYNC_FILE="$LEMMA_CACHE_DIR/sync_cache"
+        LEMMA_WATCH_DIR="$LEMMA_ROOT/.watch"
+        LEMMA_WATCH_CACHE_DIR="$LEMMA_CACHE_DIR/watch"
+        LEMMA_MGC_ENDPOINT="https://$LEMMA_MGC_REGION.magaluobjects.com"
+    }
+
+_lemma_core() {
+    local core="$_LEMMA_DIR/bin/core"
+    local rebuild=0
+    [[ ! -x "$core" ]] && rebuild=1
+    if (( rebuild == 0 )) && [[ -d "$_LEMMA_DIR/src" ]]; then
+        [[ -n "$(find "$_LEMMA_DIR/src" -type f -newer "$core" -print -quit 2>/dev/null)" ]] && rebuild=1
+    fi
+    if (( rebuild == 1 )); then
+        if ! command -v rustc >/dev/null 2>&1; then
+            printf 'error: rustc not found (needed to compile the lemma core).\n' >&2
+            return 1
+        fi
+        mkdir -p "$_LEMMA_DIR/bin" || return 1
+        rustc -C opt-level=3 -C strip=debuginfo --edition=2021 \
+            "$_LEMMA_DIR/src/main.rs" -o "$core" || return 1
+    fi
+    "$core" "$@"
+}
+
+_lemma_static_conf() {
+    local dist="$1"
+    cat <<EOF
+declare -ga ENVS=("$LEMMA_ENV") WIKIS=("$LEMMA_WIKI"); declare -gA ENV_VARS=(["$LEMMA_ENV"]="path:./,bin:./bin,tmp:./tmp,sec:./sec,mnt:./mnt") ENV_TOOLS=(["$LEMMA_ENV"]="omni@@wiki,") WIKI_VARS=(["$LEMMA_WIKI"]="path:$LEMMA_ROOT,content:$LEMMA_SRC_DIR,dist:$dist,template:$LEMMA_TEMPLATE_DIR,static:$LEMMA_STATIC_DIR,assets:$LEMMA_ASSETS_DIR,domain:$LEMMA_WIKI_DOMAIN") WIKI_AUTHORS=(["$LEMMA_WIKI::yuri"]="name:\"Yuri Ximenes\",url:\"https://ximenesyuri.com\""); __ENV="$LEMMA_ENV"
+EOF
+}
+
+_lemma_filter_rc() {
+    local src="$1" line
+    [[ -f "$src" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "declare -A WIKI_AUTHORS="*) printf '%s\n' "${line/#declare -A WIKI_AUTHORS=/declare -gA WIKI_AUTHORS=}" ;;
+            "declare -a WIKIS="*|"declare -A WIKI_VARS="*|"declare -ga ENVS"*|"declare -gA ENV_VARS"*|"ENVS+="*|"ENV_VARS["*|"__ENV="*|"WIKIS+="*|"ENV_TOOLS["*|"PROVIDERS_LOCAL["*) continue ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done < "$src"
+}
+
+_lemma_prep_conf() {
+    local src="$1" dst="$2" dist="$3"
+    mkdir -p "$(dirname -- "$dst")" || return 1
+    {
+        _lemma_static_conf "$dist"
+        _lemma_filter_rc "$src"
+    } > "$dst"
+}
+
+_lemma_require_deps() {
+    local dep
+    for dep in git curl; do
+        if ! command -v "$dep" >/dev/null 2>&1; then
+            printf 'error: missing %s!\n' "$dep" >&2
+            return 1
+        fi
+    done
+}
+
+_lemma_require_omni() {
+    if [[ ! -f "$LEMMA_OMNI/init" || ! -f "$LEMMA_OMNIRC" ]]; then
+        printf "error: tool 'wiki' not found. Try 'lemma install'.\n" >&2
+        return 1
+    fi
+}
+
+_lemma_run_isolated() {
+    local fn="$1"
+    shift
+    if [[ -z "$LEMMA_INIT_PATH" || ! -f "$LEMMA_INIT_PATH" ]]; then
+        printf 'error: could not locate the lemma tool entrypoint\n' >&2
+        return 1
+    fi
+    # Run repository commands in a clean bash process. The caller's shell may
+    # already have another omni instance loaded (with its own arrays and
+    # aliases), which conflicts with the .omni installation used here.
+    "${BASH:-bash}" --noprofile --norc -c '
+        lemma_init="$1"
+        lemma_project="$2"
+        lemma_fn="$3"
+        shift 3
+        source "$lemma_init" || exit 1
+        __lemma__ || exit 1
+        LEMMA_PROJECT="$lemma_project"
+        _lemma_configure
+        "$lemma_fn" "$@"
+    ' lemma "$LEMMA_INIT_PATH" "$LEMMA_ROOT" "$fn" "$@"
+}
+
+_lemma_require_publish_env() {
+    if [[ -z "${MGC_OS_ACCESS_ID:-}" ]]; then
+        printf 'error: MGC_OS_ACCESS_ID not set\n' >&2
+        return 1
+    fi
+    if [[ -z "${MGC_OS_ACCESS_SECRET:-}" ]]; then
+        printf 'error: MGC_OS_ACCESS_SECRET not set\n' >&2
+        return 1
+    fi
+}
+
+}

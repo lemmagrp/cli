@@ -14,7 +14,20 @@ The tool detects the project root from the current directory by looking for `.le
 - Publishing and remote synchronization (`lemma publish`, `lemma sync`).
 - Content checks and automatic fixes (`lemma check`, `lemma fix`).
 - Renaming numbered wiki files (`lemma move`).
+- Wiki author management for pages and `{{ author id=<id> }}` links (`lemma member`).
 - Bash completion for commands, flags, paths, and modes.
+
+## Layout
+
+```
+init            Omni tool entrypoint, dispatch, help, and completion
+mods/helper     Shared configuration, conf generation, core runner, and execution helpers
+mods/repo       Install, update, build, serve, publish, and sync commands
+mods/content    Move, check, and fix commands
+mods/member     Wiki author (member) management
+src/            Rust core for check/fix diagnostics and prompt generation
+bin/core        Prebuilt Rust core binary
+```
 
 # Install
 
@@ -70,6 +83,7 @@ lemma <command> [options]
 | `lemma check <mode> [path]` | Check links, code, diagrams, indices, or syntax |
 | `lemma fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
 | `lemma move <up\|down> <step>` | Rename numbered wiki files |
+| `lemma member new\|ls\|get\|set\|rm` | Manage wiki authors (`name` and `url`) |
 | `lemma help [command]` | Show help |
 
 Check/fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
@@ -83,6 +97,20 @@ lemma serve [-w|--watch] [-p|--port <port>] [-o|--open] [--no-open] [-j|--jobs <
 - Without `--watch`, serves the already built `dist/` directory.
 - With `--watch`, watches `content/` and rebuilds into `.watch/`.
 - `SERVE_PORT` and `SERVE_OPEN` can be used as defaults.
+
+## Member Management
+
+`lemma member` manages the project's `wiki author` registry. The registered `name` and `url` are used by `author:` page frontmatter and by inline `{{ author id=<id> }}` links.
+
+```bash
+lemma member ls
+lemma member get <id>
+lemma member new <id> -n|--name "<Full Name>" [-u|--url "<https://...>"]
+lemma member set <id> [-n|--name "<Full Name>"] [-u|--url "<https://...>"]
+lemma member rm <id>
+```
+
+`get` shows a single member; `new` requires `--name` when creating a member; `set` keeps any field that is not supplied. Both update an existing ID, and `rm` removes it. Changes are stored in `.omni/omnirc` and preserved across `lemma update -a`.
 
 ## Publish Environment
 
@@ -100,8 +128,7 @@ Optional overrides: `MGC_BUCKET`, `MGC_DEST_DIR`, `MGC_REGION`.
 - `bash` >= 4
 - `git`
 - `curl` (for `publish`/`sync`)
-- `python3` (for `check`/`fix`)
-- `rustc` (used by the wiki tool to compile its builder/server)
+- `rustc` (used to compile the wiki builder/server and the lemma Rust core when needed)
 
 # Migration from `.lemma`
 

@@ -1,0 +1,206 @@
+#! /bin/bash
+
+__member__() {
+    _lemma_usage_member() {
+        cat <<'EOF'
+Usage: lemma member <new|ls|get|set|rm> [options]
+
+Manage the wiki authors (name and url) used by the lemma website.
+
+  ls                         List registered members
+  get <id>                   Show a single member
+  new <id> -n|--name <name> [-u|--url <url>]
+                             Register a member (updates it if it already exists)
+  set <id> [-n|--name <name>] [-u|--url <url>]
+                             Update a member (unspecified fields are kept)
+  rm <id>                    Remove a member
+
+Examples:
+  lemma member new yuri --name "Yuri Ximenes" --url "https://ximenesyuri.com"
+  lemma member set yuri --url "https://example.com"
+  lemma member ls
+  lemma member get yuri
+  lemma member rm yuri
+EOF
+    }
+
+    _lemma_member_load() {
+        export OMNI="$LEMMA_OMNI_DIR"
+        export OMNIRC="$LEMMA_OMNIRC"
+        rm -f "$LEMMA_OMNI_DIR/.init.cache"
+        source "$LEMMA_OMNI/init" || return 1
+        rm -f "$LEMMA_OMNI_DIR/.init.cache"
+        declare -p WIKI_AUTHORS >/dev/null 2>&1 || declare -gA WIKI_AUTHORS=()
+
+        # `wiki author` serializes WIKI_AUTHORS as `declare -A`, which becomes a
+        # function-local variable when the config is sourced by omni's __init__.
+        # Re-evaluate the last declaration as global so it survives this function.
+        local authors_line
+        authors_line="$(awk '/^declare -A WIKI_AUTHORS=/{line=$0} END{print line}' "$LEMMA_OMNIRC")"
+        if [[ -n "$authors_line" ]]; then
+            eval "${authors_line/#declare -A WIKI_AUTHORS=/declare -gA WIKI_AUTHORS=}"
+        fi
+    }
+
+    _lemma_member() {
+        _lemma_require_omni || return 1
+
+        local subcmd="${1:-}"
+        (( $# > 0 )) && shift
+
+        case "$subcmd" in
+            ls|list)
+                if (( $# > 0 )); then
+                    printf "error: unexpected argument '%s'.\n" "$1" >&2
+                    _lemma_usage_member >&2
+                    return 1
+                fi
+                _lemma_member_load || return 1
+
+                local prefix="${LEMMA_WIKI}::" key id
+                local -a ids=()
+                for key in "${!WIKI_AUTHORS[@]}"; do
+                    [[ "$key" == "$prefix"* ]] || continue
+                    ids+=("${key#"$prefix"}")
+                done
+                if (( ${#ids[@]} == 0 )); then
+                    printf 'No members registered.\n'
+                    return 0
+                fi
+                while IFS= read -r id; do
+                    key="${prefix}${id}"
+                    printf '%s -> %s\n' "$id" "${WIKI_AUTHORS[$key]}"
+                done < <(printf '%s\n' "${ids[@]}" | sort)
+                ;;
+            get|show)
+                local id="${1:-}"
+                (( $# > 0 )) && shift
+                if [[ -z "$id" ]]; then
+                    printf 'error: missing member id.\n' >&2
+                    _lemma_usage_member >&2
+                    return 1
+                fi
+                if (( $# > 0 )); then
+                    printf "error: unexpected argument '%s'.\n" "$1" >&2
+                    _lemma_usage_member >&2
+                    return 1
+                fi
+                _lemma_member_load || return 1
+                local key="${LEMMA_WIKI}::${id}"
+                if [[ -z "${WIKI_AUTHORS[$key]:-}" ]]; then
+                    printf "error: member '%s' not found.\n" "$id" >&2
+                    return 1
+                fi
+                printf '%s -> %s\n' "$id" "${WIKI_AUTHORS[$key]}"
+                ;;
+            new|set)
+                local id="" name="" url="" have_name=0 have_url=0
+                while (( $# > 0 )); do
+                    case "$1" in
+                        -n|--name)
+                            if (( $# < 2 )); then
+                                printf 'error: %s requires a value.\n' "$1" >&2
+                                return 1
+                            fi
+                            name="$2"; have_name=1; shift 2 ;;
+                        -u|--url)
+                            if (( $# < 2 )); then
+                                printf 'error: %s requires a value.\n' "$1" >&2
+                                return 1
+                            fi
+                            url="$2"; have_url=1; shift 2 ;;
+                        -h|--help)
+                            _lemma_usage_member; return 0 ;;
+                        -*)
+                            printf "error: unknown member option '%s'.\n" "$1" >&2
+                            _lemma_usage_member >&2
+                            return 1 ;;
+                        *)
+                            if [[ -z "$id" ]]; then
+                                id="$1"
+                                shift
+                            else
+                                printf "error: unexpected argument '%s'.\n" "$1" >&2
+                                _lemma_usage_member >&2
+                                return 1
+                            fi
+                            ;;
+                    esac
+                done
+
+                if [[ -z "$id" ]]; then
+                    printf 'error: missing member id.\n' >&2
+                    _lemma_usage_member >&2
+                    return 1
+                fi
+                if [[ ! "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+                    printf "error: invalid member id '%s' (use letters, digits, '.', '_' or '-').\n" "$id" >&2
+                    return 1
+                fi
+                _lemma_member_load || return 1
+                local key="${LEMMA_WIKI}::${id}"
+                local existing="${WIKI_AUTHORS[$key]:-}"
+                if [[ -z "$existing" ]] && (( have_name == 0 )); then
+                    printf "error: -n|--name is required when creating a member.\n" >&2
+                    return 1
+                fi
+                if [[ -n "$existing" ]] && (( have_name == 0 && have_url == 0 )); then
+                    printf "error: specify -n|--name and/or -u|--url to update member '%s'.\n" "$id" >&2
+                    return 1
+                fi
+
+                if [[ -n "$existing" ]]; then
+                    local current_name="" current_url=""
+                    if [[ "$existing" =~ name:\"([^\"]*)\" ]]; then
+                        current_name="${BASH_REMATCH[1]}"
+                    fi
+                    if [[ "$existing" =~ url:\"([^\"]*)\" ]]; then
+                        current_url="${BASH_REMATCH[1]}"
+                    fi
+                    (( have_name == 0 )) && name="$current_name"
+                    (( have_url == 0 )) && url="$current_url"
+                fi
+
+                omni --conf "$LEMMA_OMNIRC" tools call wiki author new "$id" \
+                    -w "$LEMMA_WIKI" -n "$name" -u "$url" --provider omni || return 1
+                if [[ -n "$existing" ]]; then
+                    printf "done: member '%s' updated.\n" "$id"
+                else
+                    printf "done: member '%s' registered.\n" "$id"
+                fi
+                ;;
+            rm|remove)
+                local id="${1:-}"
+                (( $# > 0 )) && shift
+                if [[ -z "$id" ]]; then
+                    printf 'error: missing member id.\n' >&2
+                    _lemma_usage_member >&2
+                    return 1
+                fi
+                if (( $# > 0 )); then
+                    printf "error: unexpected argument '%s'.\n" "$1" >&2
+                    _lemma_usage_member >&2
+                    return 1
+                fi
+                _lemma_member_load || return 1
+                local key="${LEMMA_WIKI}::${id}"
+                if [[ -z "${WIKI_AUTHORS[$key]:-}" ]]; then
+                    printf "error: member '%s' not found.\n" "$id" >&2
+                    return 1
+                fi
+                omni --conf "$LEMMA_OMNIRC" tools call wiki author rm "$id" --provider omni || return 1
+                printf "done: member '%s' removed.\n" "$id"
+                ;;
+            ""|-h|--help|help)
+                _lemma_usage_member
+                [[ -n "$subcmd" ]]
+                ;;
+            *)
+                printf "error: unknown member command '%s'.\n" "$subcmd" >&2
+                _lemma_usage_member >&2
+                return 1
+                ;;
+        esac
+    }
+
+}
