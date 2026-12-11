@@ -157,6 +157,179 @@ fn parse_arrow(rest: &str) -> Option<(String, String, String)> {
     ))
 }
 
+fn is_subscript_index_char(c: u8) -> bool {
+    c.is_ascii_digit() || matches!(c, b'n' | b'i' | b'j' | b'k' | b'm')
+}
+
+fn subscript_tokens_in_line(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'<' | b'>') {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'_' {
+                out.push(format!("relational subscript '{}'", &line[i..=j]));
+            }
+        }
+        if bytes[i] == b'_' && i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            let mut j = i + 1;
+            let start = j;
+            while j < bytes.len() && is_subscript_index_char(bytes[j]) {
+                j += 1;
+            }
+            if j > start
+                && j - start <= 2
+                && (j == bytes.len()
+                    || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_'))
+            {
+                out.push(format!("family subscript '{}'", &line[i - 1..j]));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn idea_has_connector(value: &str) -> bool {
+    value.contains("tal que")
+        || value.contains("tais que")
+        || value.contains(" se ")
+        || value.contains(" se:")
+        || value.contains(" se,")
+        || value.contains("cuj")
+        || value.contains("para o qual")
+        || value.contains("para os quais")
+        || value.contains("para as quais")
+}
+
+fn field_line_index(block: &[Line<'_>], key: &str) -> Option<usize> {
+    block.iter().position(|line| {
+        let m = marker_line(line.text);
+        m.prefix_count == 1
+            && m.rest
+                .strip_prefix(key)
+                .map(|after| after.starts_with(':'))
+                .unwrap_or(false)
+    })
+}
+
+fn enumerated_items_after(block: &[Line<'_>], idea_idx: usize) -> usize {
+    let mut end = block.len();
+    for (idx, line) in block.iter().enumerate().skip(idea_idx + 1) {
+        let m = marker_line(line.text);
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            end = idx;
+            break;
+        }
+    }
+    let mut count = 0usize;
+    for line in block.iter().take(end).skip(idea_idx + 1) {
+        let m = marker_line(line.text);
+        if m.prefix_count != 1 {
+            continue;
+        }
+        let rest = m.rest.trim_start();
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && i < bytes.len() && bytes[i] == b'.' {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let idea = field_match(block, "idea", false);
+    if let Some(idea) = idea.as_ref() {
+        let value = idea.value.trim();
+        let mut idea_end = block.len();
+        for (idx, line) in block.iter().enumerate().skip(idea.line_idx + 1) {
+            let m = marker_line(line.text);
+            if m.prefix_count == 1 && is_field_line(m.rest) {
+                idea_end = idx;
+                break;
+            }
+        }
+        let mut idea_text = String::new();
+        for line in block.iter().take(idea_end).skip(idea.line_idx) {
+            idea_text.push_str(line.text);
+            idea_text.push(' ');
+        }
+        if value.starts_with("O mesmo que ") {
+            // synonym block
+        } else if value.starts_with("Diz-se que ") {
+            if !idea_text.contains(" se") {
+                out.push((
+                    idea.line_idx,
+                    "idea 'Diz-se que ...' without 'se'".to_string(),
+                ));
+            }
+        } else if enumerated_items_after(block, idea.line_idx) > 0
+            && !idea_has_connector(&idea_text)
+        {
+            out.push((
+                idea.line_idx,
+                "idea with enumerated items but without 'tal que'/'se'".to_string(),
+            ));
+        }
+    }
+
+    let specs = [
+        ("given", 0usize),
+        ("with", 1),
+        ("idea", 2),
+        ("diagrams", 3),
+        ("notation", 4),
+        ("details", 5),
+    ];
+    let mut found: Vec<(usize, usize, &str)> = Vec::new();
+    for (name, rank) in specs {
+        if let Some(idx) = field_line_index(block, name) {
+            found.push((idx, rank, name));
+        }
+    }
+    found.sort_by_key(|x| x.0);
+    for pair in found.windows(2) {
+        if pair[0].1 > pair[1].1 {
+            out.push((
+                pair[1].0,
+                format!(
+                    "field '{}:' appears after '{}:'",
+                    pair[1].2, pair[0].2
+                ),
+            ));
+        }
+    }
+
+    if let Some(notation_idx) = field_line_index(block, "notation") {
+        let mut has_code = false;
+        for line in block.iter().skip(notation_idx + 1) {
+            if line.text.trim().is_empty() {
+                continue;
+            }
+            let m = marker_line(line.text);
+            has_code = m.prefix_count > 0 && is_braced_block(m.rest, "code");
+            break;
+        }
+        if !has_code {
+            out.push((
+                notation_idx,
+                "notation: is not followed by a block.code".to_string(),
+            ));
+        }
+    }
+
+    out
+}
+
 pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
     let target = canonical(target);
     let is_single_file = target.is_file();
@@ -175,6 +348,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
     let mut long_inline_exprs: Vec<(String, usize, usize, String)> = Vec::new();
     let mut diagram_issues: Vec<(String, usize, String)> = Vec::new();
     let mut diagram_candidates: Vec<(String, usize, String)> = Vec::new();
+    let mut skill_issues: Vec<(String, usize, String)> = Vec::new();
 
     println!("Check mode: {} | Target: {}", mode, target.display());
 
@@ -510,6 +684,43 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
         }
     }
 
+    if mode == "skill" || mode == "all" {
+        for wf in &wikis {
+            if is_skipped_doc(wf, is_single_file) {
+                continue;
+            }
+            let rel = display_path(wf, &check_root, &target, is_single_file);
+            let raw = read_text(wf);
+            let ls = lines(&raw);
+
+            for (idx, line) in ls.iter().enumerate() {
+                for token in subscript_tokens_in_line(line.text) {
+                    skill_issues.push((
+                        rel.clone(),
+                        idx + 1,
+                        format!("{} (use brackets or remove the subscript)", token),
+                    ));
+                }
+            }
+
+            for span in find_def_blocks(&raw) {
+                let block = &ls[span.start_line..=span.end_line];
+                for (idx, msg) in skill_block_issues(block) {
+                    skill_issues.push((
+                        rel.clone(),
+                        span.start_line + idx + 1,
+                        msg,
+                    ));
+                }
+            }
+        }
+
+        println!("Skill issues: {}", skill_issues.len());
+        for (rel, lno, msg) in &skill_issues {
+            println!("  [skill] {}:{} -> {}", rel, lno, msg);
+        }
+    }
+
     if mode == "code" || mode == "all" {
         for wf in &wikis {
             if is_skipped_doc(wf, is_single_file) {
@@ -638,20 +849,27 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
                 }
 
                 let b_no_blocks = remove_nested_code_blocks(&def_str);
-                let mut in_details = false;
+                let mut in_relevant = false;
                 for (offset, bline) in b_no_blocks.lines().enumerate() {
                     let stripped = bline.trim();
                     let m = marker_line(stripped);
                     let mut rest_line = "";
-                    if m.prefix_count == 1 && m.rest.starts_with("details:") {
-                        in_details = true;
-                        rest_line = m.rest["details:".len()..].trim_start();
+                    if m.prefix_count == 1
+                        && (m.rest.starts_with("idea:") || m.rest.starts_with("details:"))
+                    {
+                        in_relevant = true;
+                        let key = if m.rest.starts_with("idea:") {
+                            "idea:"
+                        } else {
+                            "details:"
+                        };
+                        rest_line = m.rest[key.len()..].trim_start();
                     } else if m.prefix_count > 0 && is_field_line(m.rest) {
-                        in_details = false;
+                        in_relevant = false;
                     } else {
                         rest_line = bline;
                     }
-                    if !in_details {
+                    if !in_relevant {
                         continue;
                     }
                     let cleaned = remove_inline_directives(rest_line);
@@ -684,19 +902,21 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
             println!("  [diag-fix]  {}:{} -> {}", rel, lno, issue);
         }
         println!(
-            "Inline code candidates for a diagram: {}",
+            "Expressions needing diagrams: {}",
             diagram_candidates.len()
         );
         for (rel, lno, expr) in &diagram_candidates {
-            println!("  [diag-cand] {}:{}: `{}`", rel, lno, expr);
+            println!("  [diag-missing] {}:{}: `{}`", rel, lno, expr);
         }
     }
 
     let issues = !broken_refs.is_empty()
         || !index_issues.is_empty()
         || !syntax_issues.is_empty()
+        || !skill_issues.is_empty()
         || !long_inline_exprs.is_empty()
-        || !diagram_issues.is_empty();
+        || !diagram_issues.is_empty()
+        || !diagram_candidates.is_empty();
     if issues {
         1
     } else {

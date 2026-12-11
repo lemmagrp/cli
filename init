@@ -77,7 +77,8 @@ Content:
   member <new|ls|get|set|rm> ...    Manage wiki authors (name and url)
   help [command]                    Show this help
 
-Check/fix modes: links, code, diagram, index, syntax, all
+Check modes: links, code, diagram, index, syntax, skill, all
+Fix modes: links, code, diagram, index, syntax, all
 EOF
     }
 
@@ -88,7 +89,11 @@ EOF
             move) _lemma_usage_move ;;
             member) _lemma_usage_member ;;
             check|fix)
-                printf 'Usage: lemma %s <links|code|diagram|index|syntax|all> [path] [--max <number>]\n' "$cmd"
+                if [[ "$cmd" == "check" ]]; then
+                    printf 'Usage: lemma check <links|code|diagram|index|syntax|skill|all> [path] [--max <number>]\n'
+                else
+                    printf 'Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]\n'
+                fi
                 ;;
             serve)
                 cat <<'EOF'

@@ -80,13 +80,16 @@ lemma <command> [options]
 | `lemma serve -w` / `--watch` | Watch content and rebuild automatically |
 | `lemma publish` | Upload `dist/` to object storage |
 | `lemma sync` | Publish and remove deleted remote files |
-| `lemma check <mode> [path]` | Check links, code, diagrams, indices, or syntax |
+| `lemma check <mode> [path]` | Check links, code, diagrams, indices, syntax, or skill compliance |
 | `lemma fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
 | `lemma move <up\|down> <step>` | Rename numbered wiki files |
 | `lemma member new\|ls\|get\|set\|rm` | Manage wiki authors (`name` and `url`) |
 | `lemma help [command]` | Show help |
 
-Check/fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
+Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `all`.
+Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
+
+`lemma check diagram` verifies diagram structure and also reports expressions in `idea:`/`details:` that look diagrammable but whose definition has no diagram.
 
 ## Serve Options
 
