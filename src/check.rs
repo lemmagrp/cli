@@ -161,8 +161,44 @@ fn is_subscript_index_char(c: u8) -> bool {
     c.is_ascii_digit() || matches!(c, b'n' | b'i' | b'j' | b'k' | b'm')
 }
 
+fn mask_non_notation_spans(line: &str) -> String {
+    let mut bytes = line.as_bytes().to_vec();
+    let mut mask = |start: usize, end: usize| {
+        for b in bytes.iter_mut().take(end).skip(start) {
+            *b = b' ';
+        }
+    };
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find("{{page:") {
+        let start = pos + rel;
+        if let Some(end_rel) = line[start..].find("}}") {
+            let end = start + end_rel + 2;
+            mask(start, end);
+            pos = end;
+        } else {
+            break;
+        }
+    }
+    let mut pos = 0usize;
+    while let Some(rel) = line[pos..].find("http") {
+        let start = pos + rel;
+        let mut end = start;
+        while end < line.len() {
+            let c = line.as_bytes()[end];
+            if c.is_ascii_whitespace() || matches!(c, b')' | b']' | b'}' | b'"') {
+                break;
+            }
+            end += 1;
+        }
+        mask(start, end);
+        pos = end;
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| line.to_string())
+}
+
 fn subscript_tokens_in_line(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
+    let masked = mask_non_notation_spans(line);
+    let bytes = masked.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -172,7 +208,7 @@ fn subscript_tokens_in_line(line: &str) -> Vec<String> {
                 j += 1;
             }
             if j < bytes.len() && bytes[j] == b'_' {
-                out.push(format!("relational subscript '{}'", &line[i..=j]));
+                out.push(format!("relational subscript '{}'", &masked[i..=j]));
             }
         }
         if bytes[i] == b'_' && i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
@@ -186,7 +222,7 @@ fn subscript_tokens_in_line(line: &str) -> Vec<String> {
                 && (j == bytes.len()
                     || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_'))
             {
-                out.push(format!("family subscript '{}'", &line[i - 1..j]));
+                out.push(format!("family subscript '{}'", &masked[i - 1..j]));
             }
         }
         i += 1;
