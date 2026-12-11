@@ -198,6 +198,7 @@ __repo__() {
 
     _lemma_build() {
         _lemma_require_omni || return 1
+        local -a extra=("$@")
 
         local conf="$LEMMA_CACHE_DIR/build/omnirc"
         _lemma_prep_conf "$LEMMA_OMNIRC" "$conf" "$LEMMA_DIST_DIR" || return 1
@@ -209,14 +210,13 @@ __repo__() {
         rm -f "$LEMMA_OMNI_DIR/.init.cache"
 
         printf 'Running native wiki build for %s...\n' "$LEMMA_WIKI"
-        omni --conf "$conf" tools call wiki build "$LEMMA_WIKI" --cache "$LEMMA_CACHE_DIR" --provider omni
+        omni --conf "$conf" tools call wiki build "$LEMMA_WIKI" --cache "$LEMMA_CACHE_DIR" --provider omni "${extra[@]}"
     }
 
     _lemma_rebuild() {
-        if [[ -d "$LEMMA_DIST_DIR" ]]; then
-            rm -rf "$LEMMA_DIST_DIR" || return 1
-        fi
-        _lemma_build "$@"
+        # Reuse caches and unchanged output files. Use `lemma rebuild --clean`
+        # to remove dist/ first and perform a truly clean build.
+        _lemma_build --rebuild "$@"
     }
 
     _lemma_serve() {

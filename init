@@ -61,7 +61,7 @@ Repository:
   update [-a|--all]          Update the lemma CLI; with -a, reinstall omni and wiki
   uninstall                  Remove .omni and the .bashrc loader
   build                      Build the wiki into dist/
-  rebuild                    Remove dist/ and build from scratch
+  rebuild [--clean]          Rebuild all pages (--clean removes dist/ first)
   serve [-w|--watch]         Serve the built site; with -w, watch and rebuild
         [-p|--port <port>]   Port to listen on (default: 8080)
         [-o|--open]          Open the site in the browser

@@ -283,6 +283,25 @@ fn enumerated_items_after(block: &[Line<'_>], idea_idx: usize) -> usize {
 
 fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
+    for (idx, line) in block.iter().enumerate() {
+        let s = line.text;
+        for phrase in [
+            "vista como",
+            "expressando que",
+            "as igualdades exibidas valem",
+            "a primeira igualdade exibida",
+            "a segunda igualdade exibida",
+            "com o mesmo domínio",
+            "com domínio igual",
+        ] {
+            if s.contains(phrase) {
+                out.push((
+                    idx,
+                    format!("imprecise phrase '{}'; state the condition explicitly", phrase),
+                ));
+            }
+        }
+    }
     let idea = field_match(block, "idea", false);
     if let Some(idea) = idea.as_ref() {
         let value = idea.value.trim();
@@ -363,6 +382,58 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
         }
     }
 
+    out
+}
+
+fn idea_code_block_equalities(def_lines: &[Line<'_>], def_start_line: usize) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut idea_start = None;
+    for (idx, line) in def_lines.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count == 1 && m.rest.starts_with("idea:") {
+            idea_start = Some(idx);
+            break;
+        }
+    }
+    let Some(mut i) = idea_start else {
+        return out;
+    };
+    let mut idea_end = def_lines.len();
+    for (idx, line) in def_lines.iter().enumerate().skip(i + 1) {
+        let m = marker_line(line.text);
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            idea_end = idx;
+            break;
+        }
+    }
+    while i < idea_end {
+        let m = marker_line(def_lines[i].text);
+        if !(m.prefix_count > 0 && is_braced_block(m.rest, "code")) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i + 1;
+        let mut equalities = 0usize;
+        while j < idea_end {
+            let m2 = marker_line(def_lines[j].text);
+            if m2.prefix_count > 0 && is_braced_end(m2.rest) {
+                break;
+            }
+            let s = def_lines[j].text;
+            if s.matches("<<").count() >= 2 && (s.contains("==") || s.contains(" is ")) {
+                equalities += 1;
+            }
+            j += 1;
+        }
+        if equalities >= 2 {
+            out.push((
+                def_start_line + start + 1,
+                format!("block.code with {} two-sided composition equalities", equalities),
+            ));
+        }
+        i = j + 1;
+    }
     out
 }
 
@@ -877,6 +948,12 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
                                 ));
                             }
                         }
+                    }
+                }
+
+                if !has_diag {
+                    for (lno, msg) in idea_code_block_equalities(&def_lines, def_start_line) {
+                        diagram_candidates.push((rel.clone(), lno, msg));
                     }
                 }
 

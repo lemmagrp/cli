@@ -75,7 +75,7 @@ lemma <command> [options]
 | `lemma update -a` / `--all` | Update the CLI and reinstall omni and the wiki tool |
 | `lemma uninstall` | Remove `.omni` and the `.bashrc` loader |
 | `lemma build` | Build the wiki into `dist/` |
-| `lemma rebuild` | Remove `dist/` and build from scratch |
+| `lemma rebuild` | Rebuild all pages using caches; `--clean` removes `dist/` first |
 | `lemma serve` | Serve the built site |
 | `lemma serve -w` / `--watch` | Watch content and rebuild automatically |
 | `lemma publish` | Upload `dist/` to object storage |
