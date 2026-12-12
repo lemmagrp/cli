@@ -281,10 +281,214 @@ fn enumerated_items_after(block: &[Line<'_>], idea_idx: usize) -> usize {
     count
 }
 
+fn has_multi_existential(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    if !(trimmed.starts_with("para tod") || trimmed.starts_with("existe")) {
+        return false;
+    }
+    let Some(pos) = trimmed.find("existe") else {
+        return false;
+    };
+    let tail = &trimmed[pos..];
+    if tail.starts_with("existem ") {
+        return tail.contains(" e ");
+    }
+    tail.contains(" um ") && (tail.contains(" e um ") || tail.contains(" e uma "))
+}
+
+fn containing_link(s: &str, pos: usize) -> Option<&str> {
+    let open = s[..pos].rfind("{{")?;
+    let inner = &s[open + 2..];
+    let close = inner.find("}}")?;
+    if open + 2 + close < pos {
+        return None;
+    }
+    Some(&inner[..close])
+}
+
+const LINKED_TERMS: &[&str] = &[
+    "família", "diferencial", "objeto", "morfismo", "componente", "subobjeto",
+    "sequência", "tripla", "coleção", "categoria", "functor", "produto",
+    "coproduto", "identidade", "composição", "núcleo", "imagem", "conúcleo",
+    "coimagem", "relação", "conjunto", "classe", "estrutura", "operação",
+    "elemento", "entidade", "número", "função", "aplicação", "domínio",
+    "codomínio", "isomorfismo", "equivalência", "ordem", "subcoleção",
+    "índice", "termo", "tupla", "par", "grafo", "diagrama", "propriedade",
+    "tipo", "teoria",
+];
+
+const ARTICLE_WORDS: &[&str] = &[
+    "o", "a", "os", "as", "um", "uma", "uns", "umas", "do", "da", "dos",
+    "das", "no", "na", "nos", "nas", "ao", "aos", "pelo", "pela", "pelos",
+    "pelas", "num", "numa",
+];
+
+fn field_name(rest: &str) -> Option<&str> {
+    let colon = rest.find(':')?;
+    Some(&rest[..colon])
+}
+
+fn mask_markup(s: &str) -> String {
+    let mut bytes = s.as_bytes().to_vec();
+    let mut in_code = false;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            bytes[i] = b' ';
+        } else if in_code {
+            bytes[i] = b' ';
+        }
+    }
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'}' && bytes[j + 1] == b'}' {
+                    for b in &mut bytes[i..=j + 1] {
+                        *b = b' ';
+                    }
+                    i = j + 2;
+                    break;
+                }
+                j += 1;
+            }
+            if i < j {
+                i = j;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| s.to_string())
+}
+
+fn inside_emphasis(s: &str, pos: usize) -> bool {
+    let before = &s[..pos];
+    let Some(_open) = before.rfind('_') else {
+        return false;
+    };
+    let after = &s[pos..];
+    after.find('_').is_some()
+}
+
+fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut active = "";
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count == 0 {
+            continue;
+        }
+        if is_field_line(m.rest) {
+            active = field_name(m.rest).unwrap_or("");
+            if active != "idea" && active != "given" && active != "with" && active != "details" {
+                continue;
+            }
+        } else if active != "idea" && active != "given" && active != "with" && active != "details" {
+            continue;
+        }
+
+        let s = line.text;
+        let masked = mask_markup(s);
+        for term in LINKED_TERMS {
+            let mut search = 0usize;
+            while let Some(rel) = s[search..].find(term) {
+                let pos = search + rel;
+                search = pos + term.len();
+                if containing_link(s, pos).is_some() || inside_emphasis(&masked, pos) {
+                    continue;
+                }
+                let before = &s[..pos];
+                let prev = before
+                    .split(|c: char| !c.is_alphabetic())
+                    .filter(|w| !w.is_empty())
+                    .last()
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !ARTICLE_WORDS.contains(&prev.as_str()) {
+                    continue;
+                }
+                let after = &s[pos + term.len()..];
+                if let Some(tick) = after.find('`') {
+                    if tick <= 80 {
+                        out.push((
+                            idx,
+                            format!(
+                                "unlinked term '{}' before a formula; link it to its definition",
+                                term
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn uniqueness_up_to_issue(s: &str) -> Option<String> {
+    let has_relation_phrase = s.contains("a menos de");
+    if !has_relation_phrase {
+        return None;
+    }
+    let mut has_uniqueness_word = false;
+    for word in ["único", "única", "únicos", "únicas"] {
+        let mut search = 0usize;
+        while let Some(rel) = s[search..].find(word) {
+            has_uniqueness_word = true;
+            let pos = search + rel;
+            let linked_to_uniqueness = containing_link(s, pos)
+                .map(|link| link.contains("geral/relacao/unicidade."))
+                .unwrap_or(false);
+            if !linked_to_uniqueness {
+                return Some(format!(
+                    "'{}' in a uniqueness-up-to phrase is not linked to the definition of uniqueness",
+                    word
+                ));
+            }
+            search = pos + word.len();
+        }
+    }
+    if has_uniqueness_word {
+        let pos = s.find("a menos de").unwrap();
+        let relation = &s[pos + "a menos de".len()..];
+        if !relation.contains("{{def:") {
+            return Some(
+                "the relation after 'a menos de' is not linked to its definition".to_string(),
+            );
+        }
+    }
+    None
+}
+
+fn item_body(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i < bytes.len() && bytes[i] == b'.' {
+        rest[i + 1..].trim_start()
+    } else {
+        rest
+    }
+}
+
+fn item_indent(line: &str) -> Option<usize> {
+    let t = line.trim_start();
+    let after = t.strip_prefix("::")?;
+    Some(after.chars().take_while(|c| *c == ' ').count())
+}
+
 fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (idx, line) in block.iter().enumerate() {
         let s = line.text;
+        let trimmed = s.trim_start();
+        if trimmed.starts_with(":: term:") || trimmed.starts_with(":: ::") {
+            continue;
+        }
         for phrase in [
             "vista como",
             "expressando que",
@@ -293,12 +497,49 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
             "a segunda igualdade exibida",
             "com o mesmo domínio",
             "com domínio igual",
+            "a composição de",
+            "identificam-se entre si",
         ] {
             if s.contains(phrase) {
                 out.push((
                     idx,
                     format!("imprecise phrase '{}'; state the condition explicitly", phrase),
                 ));
+            }
+        }
+        let m = marker_line(s);
+        if has_multi_existential(item_body(m.rest)) {
+            out.push((
+                idx,
+                "multiple existential entities in one item; split into separate items or preliminary definitions"
+                    .to_string(),
+            ));
+        }
+        if let Some(issue) = uniqueness_up_to_issue(s) {
+            out.push((idx, issue));
+        }
+    }
+    for i in 0..block.len() {
+        let m = marker_line(block[i].text);
+        let body = item_body(m.rest);
+        if m.prefix_count == 1
+            && body.starts_with("para tod")
+            && body.trim_end().ends_with(':')
+        {
+            let parent_indent = item_indent(block[i].text).unwrap_or(0);
+            let mut j = i + 1;
+            while j < block.len() && block[j].text.trim().is_empty() {
+                j += 1;
+            }
+            if j < block.len() {
+                let m2 = marker_line(block[j].text);
+                let child_indent = item_indent(block[j].text).unwrap_or(0);
+                if item_body(m2.rest).starts_with("existe") && child_indent <= parent_indent {
+                    out.push((
+                        j,
+                        "existential item follows a universal item at the same list level; nest it as a subitem".to_string(),
+                    ));
+                }
             }
         }
     }
@@ -456,6 +697,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
     let mut diagram_issues: Vec<(String, usize, String)> = Vec::new();
     let mut diagram_candidates: Vec<(String, usize, String)> = Vec::new();
     let mut skill_issues: Vec<(String, usize, String)> = Vec::new();
+    let mut term_issues: Vec<(String, usize, String)> = Vec::new();
 
     println!("Check mode: {} | Target: {}", mode, target.display());
 
@@ -828,6 +1070,32 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
         }
     }
 
+    if mode == "terms" {
+        for wf in &wikis {
+            if is_skipped_doc(wf, is_single_file) {
+                continue;
+            }
+            let rel = display_path(wf, &check_root, &target, is_single_file);
+            let raw = read_text(wf);
+            let ls = lines(&raw);
+            for span in find_def_blocks(&raw) {
+                let block = &ls[span.start_line..=span.end_line];
+                for (idx, msg) in term_link_issues(block) {
+                    term_issues.push((
+                        rel.clone(),
+                        span.start_line + idx + 1,
+                        msg,
+                    ));
+                }
+            }
+        }
+
+        println!("Term link issues: {}", term_issues.len());
+        for (rel, lno, msg) in &term_issues {
+            println!("  [term] {}:{} -> {}", rel, lno, msg);
+        }
+    }
+
     if mode == "code" || mode == "all" {
         for wf in &wikis {
             if is_skipped_doc(wf, is_single_file) {
@@ -1027,6 +1295,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
         || !index_issues.is_empty()
         || !syntax_issues.is_empty()
         || !skill_issues.is_empty()
+        || !term_issues.is_empty()
         || !long_inline_exprs.is_empty()
         || !diagram_issues.is_empty()
         || !diagram_candidates.is_empty();

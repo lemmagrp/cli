@@ -198,7 +198,65 @@ __repo__() {
 
     _lemma_build() {
         _lemma_require_omni || return 1
-        local -a extra=("$@")
+        local -a extra=(--no-minify)
+        case "${1:-}" in
+            -s|--soft)
+                extra=(--rebuild --no-minify)
+                shift
+                ;;
+            -h|--hard)
+                extra=(--hard --no-minify)
+                shift
+                ;;
+            -c|--cold)
+                extra=(--cold --no-minify)
+                shift
+                ;;
+            -p|--publish|--polish)
+                extra=(--cold --minify)
+                shift
+                ;;
+            -f|--full|--fresh|--no-cache)
+                extra=(--no-cache --no-minify)
+                shift
+                ;;
+            --clean)
+                extra=(--clean --no-minify)
+                shift
+                ;;
+            -n|--no-minify)
+                extra=(--no-minify)
+                shift
+                ;;
+        esac
+        while (( $# > 0 )); do
+            extra+=("$1")
+            shift
+        done
+
+        local builder="$LEMMA_WIKI_TOOL/bin/builder"
+        local env_tsv="$LEMMA_CACHE_DIR/omni_env.tsv"
+        if [[ -x "$builder" && -f "$env_tsv" && ! "$LEMMA_OMNIRC" -nt "$env_tsv" ]]; then
+            mkdir -p "$LEMMA_CACHE_DIR" || return 1
+            local jobs
+            jobs="$(nproc 2>/dev/null || echo 4)"
+            local -a build_args=(
+                --wiki "$LEMMA_WIKI"
+                --wiki-dir "$LEMMA_WIKI_TOOL"
+                --source "$LEMMA_SRC_DIR"
+                --dist "$LEMMA_DIST_DIR"
+                --templates "$LEMMA_TEMPLATE_DIR"
+                --static "$LEMMA_STATIC_DIR"
+                --assets "$LEMMA_ASSETS_DIR"
+                --cache "$LEMMA_CACHE_DIR"
+                --config "$env_tsv"
+                --jobs "$jobs"
+            )
+            [[ -n "$LEMMA_WIKI_DOMAIN" ]] && build_args+=(--domain "$LEMMA_WIKI_DOMAIN")
+            printf 'Running native wiki build for %s...\n' "$LEMMA_WIKI"
+            "$builder" "${build_args[@]}" "${extra[@]}"
+            return $?
+        fi
 
         local conf="$LEMMA_CACHE_DIR/build/omnirc"
         _lemma_prep_conf "$LEMMA_OMNIRC" "$conf" "$LEMMA_DIST_DIR" || return 1
@@ -214,9 +272,8 @@ __repo__() {
     }
 
     _lemma_rebuild() {
-        # Reuse caches and unchanged output files. Use `lemma rebuild --clean`
-        # to remove dist/ first and perform a truly clean build.
-        _lemma_build --rebuild "$@"
+        # Deprecated compatibility alias for `lemma build --soft`.
+        _lemma_build --soft "$@"
     }
 
     _lemma_serve() {

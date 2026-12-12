@@ -60,8 +60,12 @@ Repository:
   install                    Install omni and the wiki tool in .omni
   update [-a|--all]          Update the lemma CLI; with -a, reinstall omni and wiki
   uninstall                  Remove .omni and the .bashrc loader
-  build                      Build the wiki into dist/
-  rebuild [--clean]          Rebuild all pages (--clean removes dist/ first)
+  build                      Incremental build (unminified)
+        [-s|--soft]          Soft full rebuild using caches
+        [-h|--hard]          Clear incremental caches, restore compiled pages
+        [-c|--cold]          Remove dist/ and incremental caches, restore all pages
+        [-p|--publish|--polish]
+                             Cold restore/build with HTML minification
   serve [-w|--watch]         Serve the built site; with -w, watch and rebuild
         [-p|--port <port>]   Port to listen on (default: 8080)
         [-o|--open]          Open the site in the browser
@@ -77,7 +81,7 @@ Content:
   member <new|ls|get|set|rm> ...    Manage wiki authors (name and url)
   help [command]                    Show this help
 
-Check modes: links, code, diagram, index, syntax, skill, all
+Check modes: links, code, diagram, index, syntax, skill, terms, all
 Fix modes: links, code, diagram, index, syntax, all
 EOF
     }
@@ -90,7 +94,7 @@ EOF
             member) _lemma_usage_member ;;
             check|fix)
                 if [[ "$cmd" == "check" ]]; then
-                    printf 'Usage: lemma check <links|code|diagram|index|syntax|skill|all> [path] [--max <number>]\n'
+                    printf 'Usage: lemma check <links|code|diagram|index|syntax|skill|terms|all> [path] [--max <number>]\n'
                 else
                     printf 'Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]\n'
                 fi
@@ -177,7 +181,7 @@ EOF
         prev="${COMP_WORDS[COMP_CWORD-1]}"
 
         if (( COMP_CWORD == 1 )); then
-            COMPREPLY=( $(compgen -W "install update uninstall build rebuild serve publish sync check fix move member help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "install update uninstall build serve publish sync check fix move member help" -- "$cur") )
             return 0
         fi
 
@@ -279,7 +283,7 @@ EOF
                 return 0
                 ;;
             help)
-                COMPREPLY=( $(compgen -W "install update uninstall build rebuild serve publish sync check fix move member" -- "$cur") )
+                COMPREPLY=( $(compgen -W "install update uninstall build serve publish sync check fix move member" -- "$cur") )
                 return 0
                 ;;
         esac

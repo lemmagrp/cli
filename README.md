@@ -9,7 +9,7 @@ The tool detects the project root from the current directory by looking for `.le
 # Features
 
 - Project-local omni and wiki installation (`lemma install`, `lemma update`, `lemma uninstall`).
-- Incremental builds and full rebuilds (`lemma build`, `lemma rebuild`).
+- Incremental builds and full rebuild modes (`lemma build`, `lemma build --soft|--clean|--full`).
 - Local preview server with optional watch/rebuild mode (`lemma serve`, `lemma serve --watch`).
 - Publishing and remote synchronization (`lemma publish`, `lemma sync`).
 - Content checks and automatic fixes (`lemma check`, `lemma fix`).
@@ -74,8 +74,11 @@ lemma <command> [options]
 | `lemma update` | Update the lemma CLI to the latest version |
 | `lemma update -a` / `--all` | Update the CLI and reinstall omni and the wiki tool |
 | `lemma uninstall` | Remove `.omni` and the `.bashrc` loader |
-| `lemma build` | Build the wiki into `dist/` |
-| `lemma rebuild` | Rebuild all pages using caches; `--clean` removes `dist/` first |
+| `lemma build` | Incremental build, unminified |
+| `lemma build -s` / `--soft` | Soft full rebuild using caches |
+| `lemma build -h` / `--hard` | Clear incremental caches, restore compiled pages |
+| `lemma build -c` / `--cold` | Remove `dist/` and incremental caches, restore complete site |
+| `lemma build -p` / `--publish` / `--polish` | Cold restore/build with minified publishable HTML |
 | `lemma serve` | Serve the built site |
 | `lemma serve -w` / `--watch` | Watch content and rebuild automatically |
 | `lemma publish` | Upload `dist/` to object storage |
@@ -86,7 +89,7 @@ lemma <command> [options]
 | `lemma member new\|ls\|get\|set\|rm` | Manage wiki authors (`name` and `url`) |
 | `lemma help [command]` | Show help |
 
-Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `all`.
+Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `all`.
 Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
 `lemma check diagram` verifies diagram structure and also reports expressions in `idea:`/`details:` that look diagrammable but whose definition has no diagram.
