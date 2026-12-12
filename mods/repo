@@ -369,88 +369,41 @@ __repo__() {
     }
 
     _lemma_publish() {
+        # Publishing is implemented by the wiki tool now: register an S3 target
+        # from the MGC_* settings and let `wiki deploy` handle the incremental
+        # upload (including deleting files removed from dist/).
         if [[ ! -d "$LEMMA_DIST_DIR" ]]; then
             printf '%s not found. Try `lemma build`\n' "$LEMMA_DIST_DIR" >&2
             return 1
         fi
         _lemma_require_publish_env || return 1
-        if ! command -v curl >/dev/null 2>&1; then
-            printf 'error: missing curl!\n' >&2
+
+        local builder="$LEMMA_WIKI_TOOL/bin/builder"
+        if [[ ! -x "$builder" ]]; then
+            printf 'error: wiki builder not found. Try `lemma update --all`.\n' >&2
             return 1
         fi
 
-        printf 'Publishing %s to %s/%s...\n' "$LEMMA_DIST_DIR" "$LEMMA_MGC_BUCKET" "$LEMMA_MGC_DEST_DIR"
         mkdir -p "$LEMMA_CACHE_DIR" || return 1
-        [[ -f "$LEMMA_CACHE_SYNC_FILE" ]] || : > "$LEMMA_CACHE_SYNC_FILE"
-        cp "$LEMMA_CACHE_SYNC_FILE" "$LEMMA_CACHE_SYNC_FILE.old" 2>/dev/null || true
-        : > "$LEMMA_CACHE_SYNC_FILE.new"
+        local env_tsv="$LEMMA_CACHE_DIR/publish_env.tsv"
+        {
+            printf 'TARGET\t%s::publish\ttype:s3,bucket:%s,prefix:%s,region:%s,endpoint:%s,acl:public-read\n' \
+                "$LEMMA_WIKI" "$LEMMA_MGC_BUCKET" "$LEMMA_MGC_DEST_DIR" \
+                "$LEMMA_MGC_REGION" "$LEMMA_MGC_ENDPOINT"
+        } > "$env_tsv" || return 1
 
-        local file s3_key hash old_hash ctype http_code
-        while IFS= read -r file; do
-            s3_key="${file#"$LEMMA_DIST_DIR"/}"
-            hash="$(cksum "$file" | awk '{print $1 "_" $2}')"
-            old_hash="$(awk -v k="$s3_key" '$2 == k {print $1}' "$LEMMA_CACHE_SYNC_FILE")"
-            if [[ "$hash" == "$old_hash" ]]; then
-                printf 'skipping %s (unmodified)...\n' "$s3_key"
-                printf '%s %s\n' "$hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
-                continue
-            fi
-
-            case "$file" in
-                *.html) ctype="text/html" ;;
-                *.css)  ctype="text/css" ;;
-                *.js)   ctype="application/javascript" ;;
-                *.json) ctype="application/json" ;;
-                *.png)  ctype="image/png" ;;
-                *.jpg|*.jpeg) ctype="image/jpeg" ;;
-                *.svg)  ctype="image/svg+xml" ;;
-                *)
-                    if command -v file >/dev/null 2>&1; then
-                        ctype="$(file -b --mime-type "$file")"
-                    else
-                        ctype="application/octet-stream"
-                    fi
-                    ;;
-            esac
-
-            printf 'sending %s (Content-Type: %s)...\n' "$s3_key" "$ctype"
-            http_code="$(curl -s -o /dev/null -w "%{http_code}" --user "$MGC_OS_ACCESS_ID:$MGC_OS_ACCESS_SECRET" \
-                --aws-sigv4 "aws:amz:$LEMMA_MGC_REGION:s3" \
-                -H "x-amz-acl: public-read" \
-                -H "Content-Type: $ctype" \
-                -T "$file" \
-                "$LEMMA_MGC_ENDPOINT/$LEMMA_MGC_BUCKET/$LEMMA_MGC_DEST_DIR/$s3_key")"
-
-            if [[ "$http_code" -eq 200 || "$http_code" -eq 204 || "$http_code" -eq 201 ]]; then
-                printf '%s %s\n' "$hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
-            else
-                printf 'error: failed to upload %s (HTTP %s)\n' "$s3_key" "$http_code" >&2
-                if [[ -n "$old_hash" ]]; then
-                    printf '%s %s\n' "$old_hash" "$s3_key" >> "$LEMMA_CACHE_SYNC_FILE.new"
-                fi
-            fi
-        done < <(find "$LEMMA_DIST_DIR" -type f -not -path "*/.cache/*" | sort)
-
-        mv "$LEMMA_CACHE_SYNC_FILE.new" "$LEMMA_CACHE_SYNC_FILE"
+        printf 'Publishing %s to %s/%s...\n' \
+            "$LEMMA_DIST_DIR" "$LEMMA_MGC_BUCKET" "$LEMMA_MGC_DEST_DIR"
+        WIKI_CACHE_DIR="$LEMMA_CACHE_DIR" \
+            "$builder" deploy \
+                --wiki "$LEMMA_WIKI" \
+                --target publish \
+                --dist "$LEMMA_DIST_DIR" \
+                --config "$env_tsv"
     }
 
     _lemma_sync() {
-        _lemma_publish "$@" || return 1
-
-        printf 'Syncing: checking for deleted files in %s...\n' "$LEMMA_DIST_DIR"
-        if [[ -f "$LEMMA_CACHE_SYNC_FILE.old" ]]; then
-            local old_hash old_key
-            while read -r old_hash old_key; do
-                [[ -n "${old_key:-}" ]] || continue
-                if ! awk -v k="$old_key" '$2 == k {f=1} END {exit !f}' "$LEMMA_CACHE_SYNC_FILE"; then
-                    printf 'deleting %s from remote...\n' "$old_key"
-                    curl -s -o /dev/null -w "deleted $old_key (HTTP %{http_code})\n" \
-                        --user "$MGC_OS_ACCESS_ID:$MGC_OS_ACCESS_SECRET" \
-                        --aws-sigv4 "aws:amz:$LEMMA_MGC_REGION:s3" \
-                        -X DELETE \
-                        "$LEMMA_MGC_ENDPOINT/$LEMMA_MGC_BUCKET/$LEMMA_MGC_DEST_DIR/$old_key"
-                fi
-            done < "$LEMMA_CACHE_SYNC_FILE.old"
-        fi
+        # `wiki deploy` already removes objects that disappeared from dist/.
+        _lemma_publish "$@"
     }
 }
