@@ -272,7 +272,7 @@ __repo__() {
     }
 
     _lemma_rebuild() {
-        # Deprecated compatibility alias for `lemma build --soft`.
+        # Deprecated compatibility alias for `lemma site build --soft`.
         _lemma_build --soft "$@"
     }
 
@@ -319,7 +319,7 @@ __repo__() {
 
         _lemma_require_omni || return 1
         if (( watch == 0 )) && [[ ! -d "$LEMMA_DIST_DIR" ]]; then
-            printf '%s not found. Try `lemma build`\n' "$LEMMA_DIST_DIR" >&2
+            printf '%s not found. Try `lemma site build`\n' "$LEMMA_DIST_DIR" >&2
             return 1
         fi
 
@@ -348,7 +348,7 @@ __repo__() {
                 local old_pid=""
                 read -r old_pid < "$lock" || true
                 if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
-                    printf "error: another 'lemma serve --watch' is running (pid %s). Stop it first.\n" "$old_pid" >&2
+                    printf "error: another 'lemma site serve --watch' is running (pid %s). Stop it first.\n" "$old_pid" >&2
                     return 1
                 fi
             fi
@@ -368,15 +368,15 @@ __repo__() {
         fi
     }
 
-    _lemma_publish() {
-        # Publishing is implemented by the wiki tool now: register an S3 target
+    _lemma_deploy() {
+        # Deploying is implemented by the wiki tool: register an S3 target
         # from the MGC_* settings and let `wiki deploy` handle the incremental
         # upload (including deleting files removed from dist/).
         if [[ ! -d "$LEMMA_DIST_DIR" ]]; then
-            printf '%s not found. Try `lemma build`\n' "$LEMMA_DIST_DIR" >&2
+            printf '%s not found. Try `lemma site build`\n' "$LEMMA_DIST_DIR" >&2
             return 1
         fi
-        _lemma_require_publish_env || return 1
+        _lemma_require_deploy_env || return 1
 
         local builder="$LEMMA_WIKI_TOOL/bin/builder"
         if [[ ! -x "$builder" ]]; then
@@ -392,7 +392,7 @@ __repo__() {
                 "$LEMMA_MGC_REGION" "$LEMMA_MGC_ENDPOINT"
         } > "$env_tsv" || return 1
 
-        printf 'Publishing %s to %s/%s...\n' \
+        printf 'Deploying %s to %s/%s...\n' \
             "$LEMMA_DIST_DIR" "$LEMMA_MGC_BUCKET" "$LEMMA_MGC_DEST_DIR"
         WIKI_CACHE_DIR="$LEMMA_CACHE_DIR" \
             "$builder" deploy \
@@ -402,8 +402,4 @@ __repo__() {
                 --config "$env_tsv"
     }
 
-    _lemma_sync() {
-        # `wiki deploy` already removes objects that disappeared from dist/.
-        _lemma_publish "$@"
-    }
 }

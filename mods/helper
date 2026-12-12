@@ -38,10 +38,9 @@ __helper__() {
         LEMMA_STATIC_DIR="$LEMMA_ROOT/src/static"
         LEMMA_ASSETS_DIR="$LEMMA_ROOT/src/assets"
         LEMMA_CACHE_DIR="$LEMMA_ROOT/.cache"
-        LEMMA_CACHE_SYNC_FILE="$LEMMA_CACHE_DIR/sync_cache"
         LEMMA_WATCH_DIR="$LEMMA_ROOT/.watch"
         LEMMA_WATCH_CACHE_DIR="$LEMMA_CACHE_DIR/watch"
-        LEMMA_MGC_ENDPOINT="https://$LEMMA_MGC_REGION.magaluobjects.com"
+        LEMMA_MGC_ENDPOINT="${MGC_ENDPOINT:-https://$LEMMA_MGC_REGION.magaluobjects.com}"
     }
 
 _lemma_core() {
@@ -131,7 +130,7 @@ _lemma_run_isolated() {
     ' lemma "$LEMMA_INIT_PATH" "$LEMMA_ROOT" "$fn" "$@"
 }
 
-_lemma_require_publish_env() {
+_lemma_require_deploy_env() {
     if [[ -z "${MGC_OS_ACCESS_ID:-}" ]]; then
         printf 'error: MGC_OS_ACCESS_ID not set\n' >&2
         return 1

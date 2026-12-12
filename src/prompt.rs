@@ -82,7 +82,7 @@ STRICT PORTUGUESE & SYNTAX RULES:
 6. Read the entire modified sentence from start to finish to verify flawless Portuguese grammar, preposition contractions (`na`, `da`, `pela`), and preservation of all `{{def:...}}` links.
 7. Do NOT run `lemma` commands; inspect and edit the target .wiki file(s) directly.
 
-Diagnostic from `lemma check code --max @@MAX@@`:
+Diagnostic from `lemma site check code --max @@MAX@@`:
 @@CHECK@@
 "#;
     let prompt = prompt
@@ -167,7 +167,7 @@ pub fn prompt_diagram(target: &Path, check_out: &Path, prompt_path: &Path) -> i3
 2. For definitions listed under `[diag-cand]`, add a clean orthogonal commutative `block.diagram` inside the corresponding `block.def`'s `:: details:` section to visually represent the relational/compositional identity, following the exact syntax of the repository examples below. Keep the inline/code statement intact or reference the diagram cleanly via `{{diagram:<context>.<id>:diagrama}}` where appropriate.
 Do NOT run `lemma` commands; inspect and edit the target .wiki file(s) directly.
 
-Diagnostic from `lemma check diagram`:
+Diagnostic from `lemma site check diagram`:
 @@CHECK@@
 
 Reference examples of valid `block.diagram` syntax from this repository:

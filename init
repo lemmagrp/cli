@@ -56,27 +56,28 @@ __lemma__() {
         cat <<'EOF'
 Usage: lemma <command> [options]
 
-Repository:
+Project:
   install                    Install omni and the wiki tool in .omni
   update [-a|--all]          Update the lemma CLI; with -a, reinstall omni and wiki
   uninstall                  Remove .omni and the .bashrc loader
-  build                      Incremental build (unminified)
+
+Site:
+  site build                 Incremental build (unminified)
         [-s|--soft]          Soft full rebuild using caches
         [-h|--hard]          Clear incremental caches, restore compiled pages
         [-c|--cold]          Remove dist/ and incremental caches, restore all pages
         [-p|--publish|--polish]
                              Cold restore/build with HTML minification
-  serve [-w|--watch]         Serve the built site; with -w, watch and rebuild
+  site deploy                Upload dist/ to object storage
+  site check <mode> [path] [--max <n>]   Check links, code, diagram, index or syntax
+  site fix <mode> [path] [--max <n>]     Fix links, code, diagram, index or syntax
+  site serve [-w|--watch]    Serve the built site; with -w, watch and rebuild
         [-p|--port <port>]   Port to listen on (default: 8080)
         [-o|--open]          Open the site in the browser
         [--no-open]          Do not open the browser
         [-j|--jobs <n>]      Number of build jobs (watch mode)
-  publish                    Upload dist/ to object storage
-  sync                       Publish and delete removed remote files
 
 Content:
-  check <mode> [path] [--max <n>]   Check links, code, diagram, index or syntax
-  fix <mode> [path] [--max <n>]     Fix links, code, diagram, index or syntax
   move <up|down> <step> ...         Rename numbered wiki files
   member <new|ls|get|set|rm> ...    Manage wiki authors (name and url)
   help [command]                    Show this help
@@ -92,20 +93,50 @@ EOF
             ""|help) _lemma_usage ;;
             move) _lemma_usage_move ;;
             member) _lemma_usage_member ;;
-            check|fix)
-                if [[ "$cmd" == "check" ]]; then
-                    printf 'Usage: lemma check <links|code|diagram|index|syntax|skill|terms|all> [path] [--max <number>]\n'
-                else
-                    printf 'Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]\n'
-                fi
-                ;;
-            serve)
-                cat <<'EOF'
-Usage: lemma serve [-w|--watch] [-p|--port <port>] [-o|--open] [--no-open] [-j|--jobs <n>]
+            site)
+                case "${2:-}" in
+                    "")
+                        cat <<'EOF'
+Usage: lemma site <build|deploy|check|fix|serve> [options]
+
+  site build   Build the site (see 'lemma help site build')
+  site deploy  Upload the built site to object storage
+  site check   Check links, code, diagram, index or syntax
+  site fix     Fix links, code, diagram, index or syntax
+  site serve   Serve the built site (see 'lemma help site serve')
+EOF
+                        ;;
+                    build)
+                        cat <<'EOF'
+Usage: lemma site build [-s|--soft] [-h|--hard] [-c|--cold]
+                        [-p|--publish|--polish] [-f|--full] [--clean] [-n|--no-minify]
+
+  -s, --soft           Soft full rebuild using caches
+  -h, --hard           Clear incremental caches, restore compiled pages
+  -c, --cold           Remove dist/ and incremental caches, restore all pages
+  -p, --publish        Cold restore/build with minified HTML
+  -f, --full           Rebuild everything from source (no caches)
+  --clean              Remove dist/ before building
+  -n, --no-minify      Keep the generated HTML readable
+EOF
+                        ;;
+                    deploy) printf 'Usage: lemma site deploy\n' ;;
+                    check) printf 'Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|all> [path] [--max <number>]\n' ;;
+                    fix) printf 'Usage: lemma site fix <links|code|diagram|index|syntax|all> [path] [--max <number>]\n' ;;
+                    serve)
+                        cat <<'EOF'
+Usage: lemma site serve [-w|--watch] [-p|--port <port>] [-o|--open] [--no-open] [-j|--jobs <n>]
 
 Without -w, serve the already built dist/ directory.
 With -w, watch content/ and rebuild the site on changes.
 EOF
+                        ;;
+                    *)
+                        printf "error: unknown site command '%s'.\n\n" "$2" >&2
+                        _lemma_help site >&2
+                        return 1
+                        ;;
+                esac
                 ;;
             update)
                 cat <<'EOF'
@@ -115,8 +146,20 @@ Update the lemma CLI to the latest version.
 With -a/--all, also reinstall the project-local omni framework and wiki tool.
 EOF
                 ;;
-            install|uninstall|build|rebuild|publish|sync)
+            install|uninstall)
                 printf 'Usage: lemma %s\n' "$cmd"
+                ;;
+            build|check|fix|rebuild|serve)
+                printf "error: 'lemma %s' moved to 'lemma site %s'.\n" "$cmd" "$cmd" >&2
+                return 1
+                ;;
+            publish)
+                printf "error: 'lemma publish' moved to 'lemma site deploy'.\n" >&2
+                return 1
+                ;;
+            sync)
+                printf "error: 'lemma sync' was removed; 'lemma site deploy' already syncs (and deletes removed files).\n" >&2
+                return 1
                 ;;
             *)
                 printf "error: unknown command '%s'.\n\n" "$cmd" >&2
@@ -145,27 +188,50 @@ EOF
                 return "$status"
                 ;;
             uninstall) ( _lemma_uninstall "$@" ) ;;
-            build)     _lemma_run_isolated _lemma_build "$@" ;;
-            rebuild)   _lemma_run_isolated _lemma_rebuild "$@" ;;
-            serve)     _lemma_run_isolated _lemma_serve "$@" ;;
-            publish)   ( _lemma_publish "$@" ) ;;
-            sync)      ( _lemma_sync "$@" ) ;;
-            check)
-                if (( $# == 0 )); then
-                    _lemma_help check >&2
-                    return 1
-                fi
-                _lemma_check "$@"
-                ;;
-            fix)
-                if (( $# == 0 )); then
-                    _lemma_help fix >&2
-                    return 1
-                fi
-                _lemma_fix "$@"
+            site)
+                local sub="${1:-help}"
+                (( $# > 0 )) && shift
+                case "$sub" in
+                    build)   _lemma_run_isolated _lemma_build "$@" ;;
+                    rebuild) _lemma_run_isolated _lemma_build --soft "$@" ;;
+                    deploy)  ( _lemma_deploy "$@" ) ;;
+                    check)
+                        if (( $# == 0 )); then
+                            _lemma_help site check >&2
+                            return 1
+                        fi
+                        _lemma_check "$@"
+                        ;;
+                    fix)
+                        if (( $# == 0 )); then
+                            _lemma_help site fix >&2
+                            return 1
+                        fi
+                        _lemma_fix "$@"
+                        ;;
+                    serve)   _lemma_run_isolated _lemma_serve "$@" ;;
+                    help|-h|--help) _lemma_help site "${1:-}" ;;
+                    *)
+                        printf "error: unknown site command '%s'.\n\n" "$sub" >&2
+                        _lemma_help site >&2
+                        return 1
+                        ;;
+                esac
                 ;;
             move) _lemma_move "$@" ;;
             member) _lemma_run_isolated _lemma_member "$@" ;;
+            build|rebuild|check|fix|serve)
+                printf "error: 'lemma %s' moved to 'lemma site %s'.\n" "$cmd" "$cmd" >&2
+                return 1
+                ;;
+            publish)
+                printf "error: 'lemma publish' moved to 'lemma site deploy'.\n" >&2
+                return 1
+                ;;
+            sync)
+                printf "error: 'lemma sync' was removed; 'lemma site deploy' already syncs (and deletes removed files).\n" >&2
+                return 1
+                ;;
             help|-h|--help) _lemma_help "$@" ;;
             *)
                 printf "error: unknown command '%s'.\n\n" "$cmd" >&2
@@ -181,7 +247,7 @@ EOF
         prev="${COMP_WORDS[COMP_CWORD-1]}"
 
         if (( COMP_CWORD == 1 )); then
-            COMPREPLY=( $(compgen -W "install update uninstall build serve publish sync check fix move member help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "install update uninstall site move member help" -- "$cur") )
             return 0
         fi
 
@@ -193,35 +259,54 @@ EOF
                 fi
                 return 0
                 ;;
-            check|fix)
+            site)
+                local subcmd="${COMP_WORDS[2]:-}"
                 if (( COMP_CWORD == 2 )); then
-                    COMPREPLY=( $(compgen -W "links code diagram index syntax all" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "build deploy check fix serve" -- "$cur") )
                     return 0
                 fi
-                if [[ "$prev" == "--max" ]]; then
-                    COMPREPLY=( $(compgen -W "20 30 40 50 60 80" -- "$cur") )
-                    return 0
-                fi
-                if [[ "$cur" == -* ]]; then
-                    COMPREPLY=( $(compgen -W "--max" -- "$cur") )
-                    return 0
-                fi
-                _filedir 2>/dev/null || COMPREPLY=( $(compgen -f -- "$cur") )
-                return 0
-                ;;
-            serve)
-                if [[ "$prev" == "-p" || "$prev" == "--port" ]]; then
-                    COMPREPLY=( $(compgen -W "8080 3000 4000 8000" -- "$cur") )
-                    return 0
-                fi
-                if [[ "$prev" == "-j" || "$prev" == "--jobs" ]]; then
-                    COMPREPLY=( $(compgen -W "1 2 4 8" -- "$cur") )
-                    return 0
-                fi
-                if [[ "$cur" == -* ]]; then
-                    COMPREPLY=( $(compgen -W "-w --watch -p --port -o --open --no-open -j --jobs" -- "$cur") )
-                    return 0
-                fi
+                case "$subcmd" in
+                    build)
+                        if [[ "$cur" == -* ]]; then
+                            COMPREPLY=( $(compgen -W "-s --soft -h --hard -c --cold -p --publish --polish -f --full --fresh --no-cache --clean -n --no-minify" -- "$cur") )
+                        fi
+                        return 0
+                        ;;
+                    deploy)
+                        return 0
+                        ;;
+                    serve)
+                        if [[ "$prev" == "-p" || "$prev" == "--port" ]]; then
+                            COMPREPLY=( $(compgen -W "8080 3000 4000 8000" -- "$cur") )
+                            return 0
+                        fi
+                        if [[ "$prev" == "-j" || "$prev" == "--jobs" ]]; then
+                            COMPREPLY=( $(compgen -W "1 2 4 8" -- "$cur") )
+                            return 0
+                        fi
+                        if [[ "$cur" == -* ]]; then
+                            COMPREPLY=( $(compgen -W "-w --watch -p --port -o --open --no-open -j --jobs" -- "$cur") )
+                            return 0
+                        fi
+                        return 0
+                        ;;
+                    check|fix)
+                        if (( COMP_CWORD == 3 )); then
+                            COMPREPLY=( $(compgen -W "links code diagram index syntax skill terms all" -- "$cur") )
+                            return 0
+                        fi
+                        if [[ "$prev" == "--max" ]]; then
+                            COMPREPLY=( $(compgen -W "20 30 40 50 60 80" -- "$cur") )
+                            return 0
+                        fi
+                        if [[ "$cur" == -* ]]; then
+                            COMPREPLY=( $(compgen -W "--max" -- "$cur") )
+                            return 0
+                        fi
+                        _filedir 2>/dev/null || COMPREPLY=( $(compgen -f -- "$cur") )
+                        return 0
+                        ;;
+                esac
                 return 0
                 ;;
             move)
@@ -283,7 +368,7 @@ EOF
                 return 0
                 ;;
             help)
-                COMPREPLY=( $(compgen -W "install update uninstall build serve publish sync check fix move member" -- "$cur") )
+                COMPREPLY=( $(compgen -W "install update uninstall site move member" -- "$cur") )
                 return 0
                 ;;
         esac

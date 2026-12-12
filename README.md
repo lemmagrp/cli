@@ -2,17 +2,17 @@
 
 # About
 
-**`lemma`** is a command-line tool for building, serving, checking, and publishing lemma wiki projects. It is built for the [Omni Shell Framework](https://github.com/omnishell/omni) and wraps a project-local `omni` + `wiki` installation.
+**`lemma`** is a command-line tool for building, serving, checking, and deploying lemma wiki projects. It is built for the [Omni Shell Framework](https://github.com/omnishell/omni) and wraps a project-local `omni` + `wiki` installation.
 
 The tool detects the project root from the current directory by looking for `.lemma`, `content/` + `src/`, or `.omni/tools/wiki`. Set `LEMMA_PROJECT` to point at a project explicitly.
 
 # Features
 
 - Project-local omni and wiki installation (`lemma install`, `lemma update`, `lemma uninstall`).
-- Incremental builds and full rebuild modes (`lemma build`, `lemma build --soft|--clean|--full`).
-- Local preview server with optional watch/rebuild mode (`lemma serve`, `lemma serve --watch`).
-- Publishing and remote synchronization (`lemma publish`, `lemma sync`).
-- Content checks and automatic fixes (`lemma check`, `lemma fix`).
+- Incremental builds and full rebuild modes (`lemma site build`, `lemma site build --soft|--clean|--full`).
+- Local preview server with optional watch/rebuild mode (`lemma site serve`, `lemma site serve --watch`).
+- Deployment to object storage, with incremental uploads and removal of deleted files (`lemma site deploy`).
+- Content checks and automatic fixes (`lemma site check`, `lemma site fix`).
 - Renaming numbered wiki files (`lemma move`).
 - Wiki author management for pages and `{{ author id=<id> }}` links (`lemma member`).
 - Bash completion for commands, flags, paths, and modes.
@@ -22,8 +22,8 @@ The tool detects the project root from the current directory by looking for `.le
 ```
 init            Omni tool entrypoint, dispatch, help, and completion
 mods/helper     Shared configuration, conf generation, core runner, and execution helpers
-mods/repo       Install, update, build, serve, publish, and sync commands
-mods/content    Move, check, and fix commands
+mods/repo       Install, update, site build/deploy, and serve commands
+mods/content    Move, site check, and site fix commands
 mods/member     Wiki author (member) management
 src/            Rust core for check/fix diagnostics and prompt generation
 bin/core        Prebuilt Rust core binary
@@ -49,7 +49,7 @@ From the project root:
 
 ```bash
 lemma install
-lemma build
+lemma site build
 ```
 
 `lemma install` creates the project-local `.omni` directory, installs the omni framework and the wiki tool there, installs this CLI in `.omni/tools/lemma`, and registers both `wiki` and `lemma` in `.omni/omnirc` under `ENV_TOOLS`.
@@ -74,17 +74,16 @@ lemma <command> [options]
 | `lemma update` | Update the lemma CLI to the latest version |
 | `lemma update -a` / `--all` | Update the CLI and reinstall omni and the wiki tool |
 | `lemma uninstall` | Remove `.omni` and the `.bashrc` loader |
-| `lemma build` | Incremental build, unminified |
-| `lemma build -s` / `--soft` | Soft full rebuild using caches |
-| `lemma build -h` / `--hard` | Clear incremental caches, restore compiled pages |
-| `lemma build -c` / `--cold` | Remove `dist/` and incremental caches, restore complete site |
-| `lemma build -p` / `--publish` / `--polish` | Cold restore/build with minified publishable HTML |
-| `lemma serve` | Serve the built site |
-| `lemma serve -w` / `--watch` | Watch content and rebuild automatically |
-| `lemma publish` | Upload `dist/` to object storage |
-| `lemma sync` | Publish and remove deleted remote files |
-| `lemma check <mode> [path]` | Check links, code, diagrams, indices, syntax, or skill compliance |
-| `lemma fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
+| `lemma site build` | Incremental build, unminified |
+| `lemma site build -s` / `--soft` | Soft full rebuild using caches |
+| `lemma site build -h` / `--hard` | Clear incremental caches, restore compiled pages |
+| `lemma site build -c` / `--cold` | Remove `dist/` and incremental caches, restore complete site |
+| `lemma site build -p` / `--publish` / `--polish` | Cold restore/build with minified publishable HTML |
+| `lemma site serve` | Serve the built site |
+| `lemma site serve -w` / `--watch` | Watch content and rebuild automatically |
+| `lemma site deploy` | Upload `dist/` to object storage (incremental, deletes removed files) |
+| `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, or skill compliance |
+| `lemma site fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
 | `lemma move <up\|down> <step>` | Rename numbered wiki files |
 | `lemma member new\|ls\|get\|set\|rm` | Manage wiki authors (`name` and `url`) |
 | `lemma help [command]` | Show help |
@@ -92,12 +91,12 @@ lemma <command> [options]
 Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `all`.
 Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
-`lemma check diagram` verifies diagram structure and also reports expressions in `idea:`/`details:` that look diagrammable but whose definition has no diagram.
+`lemma site check diagram` verifies diagram structure and also reports expressions in `idea:`/`details:` that look diagrammable but whose definition has no diagram.
 
 ## Serve Options
 
 ```bash
-lemma serve [-w|--watch] [-p|--port <port>] [-o|--open] [--no-open] [-j|--jobs <n>]
+lemma site serve [-w|--watch] [-p|--port <port>] [-o|--open] [--no-open] [-j|--jobs <n>]
 ```
 
 - Without `--watch`, serves the already built `dist/` directory.
@@ -118,9 +117,9 @@ lemma member rm <id>
 
 `get` shows a single member; `new` requires `--name` when creating a member; `set` keeps any field that is not supplied. Both update an existing ID, and `rm` removes it. Changes are stored in `.omni/omnirc` and preserved across `lemma update -a`.
 
-## Publish Environment
+## Deploy Environment
 
-`lemma publish` and `lemma sync` require:
+`lemma site deploy` requires:
 
 ```bash
 export MGC_OS_ACCESS_ID="..."
@@ -133,7 +132,7 @@ Optional overrides: `MGC_BUCKET`, `MGC_DEST_DIR`, `MGC_REGION`.
 
 - `bash` >= 4
 - `git`
-- `curl` (for `publish`/`sync`)
+- `curl` (for `site deploy`)
 - `rustc` (used to compile the wiki builder/server and the lemma Rust core when needed)
 
 # Migration from `.lemma`

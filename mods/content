@@ -150,7 +150,7 @@ __content__() {
     _lemma_check() {
         local mode="$1"
         shift 2>/dev/null || {
-            echo "Usage: lemma check <links|code|diagram|index|syntax|skill|terms|all> [path] [--max <number>]"
+            echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|all> [path] [--max <number>]"
             return 1
         }
 
@@ -158,7 +158,7 @@ __content__() {
             links|code|diagram|index|syntax|skill|terms|all) ;;
             *)
                 echo "Error: Unknown check subcommand '$mode'. Expected: links, code, diagram, index, syntax, skill, terms, or all."
-                echo "Usage: lemma check <links|code|diagram|index|syntax|skill|terms|all> [path] [--max <number>]"
+                echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|all> [path] [--max <number>]"
                 return 1
                 ;;
         esac
@@ -378,7 +378,7 @@ __content__() {
     _lemma_fix() {
         local mode="$1"
         shift 2>/dev/null || {
-            echo "Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+            echo "Usage: lemma site fix <links|code|diagram|index|syntax|all> [path] [--max <number>]"
             return 1
         }
 
@@ -386,7 +386,7 @@ __content__() {
             links|code|diagram|index|syntax|all) ;;
             *)
                 echo "Error: Unknown fix subcommand '$mode'. Expected: links, code, diagram, index, syntax, or all."
-                echo "Usage: lemma fix <links|code|diagram|index|syntax|all> [path] [--max <number>]"
+                echo "Usage: lemma site fix <links|code|diagram|index|syntax|all> [path] [--max <number>]"
                 return 1
                 ;;
         esac
