@@ -317,6 +317,13 @@ const LINKED_TERMS: &[&str] = &[
     "tipo", "teoria",
 ];
 
+// These nouns always denote a defined concept (a restriction or a reduct), so every
+// occurrence must be linked, regardless of whether a formula follows it.
+const ALWAYS_LINKED_REFS: &[&str] = &["restrição", "restrições", "reduto", "redutos"];
+
+// Verbs are followed by their object, so they need a different heuristic than nouns.
+const VERB_LINKED_TERMS: &[&str] = &["vincula", "vinculam"];
+
 const ARTICLE_WORDS: &[&str] = &[
     "o", "a", "os", "as", "um", "uma", "uns", "umas", "do", "da", "dos",
     "das", "no", "na", "nos", "nas", "ao", "aos", "pelo", "pela", "pelos",
@@ -396,6 +403,18 @@ fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
             while let Some(rel) = s[search..].find(term) {
                 let pos = search + rel;
                 search = pos + term.len();
+                if pos > 0 {
+                    let prev = s[..pos].chars().last().unwrap();
+                    if prev.is_alphanumeric() || prev == '_' {
+                        continue;
+                    }
+                }
+                if pos + term.len() < s.len() {
+                    let next = s[pos + term.len()..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' {
+                        continue;
+                    }
+                }
                 if containing_link(s, pos).is_some() || inside_emphasis(&masked, pos) {
                     continue;
                 }
@@ -420,6 +439,88 @@ fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
                             ),
                         ));
                     }
+                }
+            }
+        }
+
+        for term in ALWAYS_LINKED_REFS {
+            let mut search = 0usize;
+            while let Some(rel) = s[search..].find(term) {
+                let pos = search + rel;
+                search = pos + term.len();
+                if pos > 0 {
+                    let prev = s[..pos].chars().last().unwrap();
+                    if prev.is_alphanumeric() || prev == '_' {
+                        continue;
+                    }
+                }
+                if pos + term.len() < s.len() {
+                    let next = s[pos + term.len()..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' {
+                        continue;
+                    }
+                }
+                if containing_link(s, pos).is_some() || inside_emphasis(&masked, pos) {
+                    continue;
+                }
+                if masked.as_bytes().get(pos) == Some(&b' ')
+                    && s.as_bytes().get(pos) != Some(&b' ')
+                {
+                    continue;
+                }
+                out.push((
+                    idx,
+                    format!(
+                        "unlinked term '{}'; link it to its definition",
+                        term
+                    ),
+                ));
+            }
+        }
+
+        for term in VERB_LINKED_TERMS {
+            let mut search = 0usize;
+            while let Some(rel) = s[search..].find(term) {
+                let pos = search + rel;
+                search = pos + term.len();
+                if pos > 0 {
+                    let prev = s[..pos].chars().last().unwrap();
+                    if prev.is_alphanumeric() || prev == '_' {
+                        continue;
+                    }
+                }
+                if pos + term.len() < s.len() {
+                    let next = s[pos + term.len()..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' {
+                        continue;
+                    }
+                }
+                if containing_link(s, pos).is_some() || inside_emphasis(&masked, pos) {
+                    continue;
+                }
+                let after = &s[pos + term.len()..];
+                let rest = after.trim_start();
+                let first_end = rest
+                    .find(|c: char| !c.is_alphabetic())
+                    .unwrap_or(rest.len());
+                if first_end == 0 {
+                    continue;
+                }
+                let first = rest[..first_end].to_lowercase();
+                if !ARTICLE_WORDS.contains(&first.as_str()) {
+                    continue;
+                }
+                let tail = &rest[first_end..];
+                let has_object = tail.find("{{def:").map(|p| p <= 80).unwrap_or(false)
+                    || tail.find('`').map(|p| p <= 80).unwrap_or(false);
+                if has_object {
+                    out.push((
+                        idx,
+                        format!(
+                            "unlinked term '{}' used transitively; link it to its definition",
+                            term
+                        ),
+                    ));
                 }
             }
         }
@@ -481,6 +582,78 @@ fn item_indent(line: &str) -> Option<usize> {
     Some(after.chars().take_while(|c| *c == ' ').count())
 }
 
+fn is_universal_item(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    ["para todo ", "para toda ", "para todos ", "para todas "]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+fn universal_item_issues(block: &[Line<'_>], idx: usize) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let m = marker_line(block[idx].text);
+    let body = item_body(m.rest);
+    let payload = body.trim_end();
+    let issue = |msg: &str, at: usize| (at, msg.to_string());
+
+    if payload.ends_with(':') {
+        let parent_indent = item_indent(block[idx].text).unwrap_or(0);
+        let mut j = idx + 1;
+        while j < block.len() && block[j].text.trim().is_empty() {
+            j += 1;
+        }
+        if j < block.len() {
+            let m2 = marker_line(block[j].text);
+            let child_indent = item_indent(block[j].text).unwrap_or(0);
+            let starts_item = m2
+                .rest
+                .trim_start()
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false);
+            if starts_item && child_indent > parent_indent {
+                return out;
+            }
+        }
+        return vec![issue(
+            "universal item ends with ':' without a nested subitem; nest the continuation as a subitem",
+            idx,
+        )];
+    }
+
+    if body.contains(':') {
+        out.push((
+            idx,
+            format!(
+                "universal item continues on the same line after ':'; put the continuation in a subitem"
+            ),
+        ));
+        return out;
+    }
+    if let Some(comma) = body.find(", ") {
+        let tail = &body[comma + 2..];
+        let first = tail
+            .split(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        if ARTICLE_WORDS.contains(&first.as_str()) {
+            out.push((
+                idx,
+                "universal item continues on the same line after the comma; put the continuation in a subitem"
+                    .to_string(),
+            ));
+        }
+    } else if !payload.contains(',') && !payload.contains("{{def:") && !payload.contains('`') {
+        out.push((
+            idx,
+            "universal item has no nested subitem; end it with ':' and nest the continuation".to_string(),
+        ));
+    }
+    out
+}
+
 fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (idx, line) in block.iter().enumerate() {
@@ -517,6 +690,34 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
         }
         if let Some(issue) = uniqueness_up_to_issue(s) {
             out.push((idx, issue));
+        }
+    }
+    // Universal items in `idea:` behave like a `for` loop: the continuation is a subitem.
+    let mut in_idea = false;
+    let mut code_depth = 0usize;
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            code_depth = m.prefix_count;
+            continue;
+        }
+        if code_depth > 0 {
+            if m.prefix_count == code_depth && is_braced_end(m.rest) {
+                code_depth = 0;
+            }
+            continue;
+        }
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            let name = field_name(m.rest).unwrap_or("");
+            in_idea = name == "idea";
+            continue;
+        }
+        if !in_idea || m.prefix_count == 0 {
+            continue;
+        }
+        let body = item_body(m.rest);
+        if is_universal_item(body) {
+            out.extend(universal_item_issues(block, idx));
         }
     }
     for i in 0..block.len() {
@@ -1070,7 +1271,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
         }
     }
 
-    if mode == "terms" {
+    if mode == "terms" || mode == "all" {
         for wf in &wikis {
             if is_skipped_doc(wf, is_single_file) {
                 continue;
