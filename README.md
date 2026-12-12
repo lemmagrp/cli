@@ -13,7 +13,7 @@ The tool detects the project root from the current directory by looking for `.le
 - Local preview server with optional watch/rebuild mode (`lemma site serve`, `lemma site serve --watch`).
 - Deployment to object storage, with incremental uploads and removal of deleted files (`lemma site deploy`).
 - Content checks and automatic fixes (`lemma site check`, `lemma site fix`).
-- Renaming numbered wiki files (`lemma move`).
+- Renaming numbered wiki files (`lemma site move`).
 - Wiki author management for pages and `{{ author id=<id> }}` links (`lemma member`).
 - Bash completion for commands, flags, paths, and modes.
 
@@ -23,7 +23,7 @@ The tool detects the project root from the current directory by looking for `.le
 init            Omni tool entrypoint, dispatch, help, and completion
 mods/helper     Shared configuration, conf generation, core runner, and execution helpers
 mods/repo       Install, update, site build/deploy, and serve commands
-mods/content    Move, site check, and site fix commands
+mods/content    site check, site fix, and site move commands
 mods/member     Wiki author (member) management
 src/            Rust core for check/fix diagnostics and prompt generation
 bin/core        Prebuilt Rust core binary
@@ -84,7 +84,7 @@ lemma <command> [options]
 | `lemma site deploy` | Upload `dist/` to object storage (incremental, deletes removed files) |
 | `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, or skill compliance |
 | `lemma site fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
-| `lemma move <up\|down> <step>` | Rename numbered wiki files |
+| `lemma site move <+N\|-N> [-f\|--from <n>] [-t\|--to <n>]` | Shift numbered wiki filenames up (`+N`) or down (`-N`) |
 | `lemma member new\|ls\|get\|set\|rm` | Manage wiki authors (`name` and `url`) |
 | `lemma help [command]` | Show help |
 
@@ -92,6 +92,21 @@ Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `a
 Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
 `lemma site check diagram` verifies diagram structure and also reports expressions in `idea:`/`details:` that look diagrammable but whose definition has no diagram.
+
+## Move Options
+
+`lemma site move` shifts the numeric prefix of `NN.name` wiki files:
+
+```bash
+lemma site move +1                     # add 1 to every numbered file
+lemma site move -1 -f 3                # subtract 1 from numbers 3 and above
+lemma site move +5 -f 2 -t 10          # add 5 to numbers 2..10
+```
+
+`-t/--to` defaults to the last number, and `-f/--from` defaults to the first
+number (so the command applies to all numbered files). Files are moved from
+the highest number down when increasing and from the lowest up when
+decreasing, so batches never overwrite each other.
 
 ## Serve Options
 

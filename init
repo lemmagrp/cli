@@ -71,6 +71,9 @@ Site:
   site deploy                Upload dist/ to object storage
   site check <mode> [path] [--max <n>]   Check links, code, diagram, index or syntax
   site fix <mode> [path] [--max <n>]     Fix links, code, diagram, index or syntax
+  site move <+N|-N>          Shift numbered filenames up (+) or down (-)
+        [-f|--from <n>]      First number to move (default: all)
+        [-t|--to <n>]        Last number to move (default: from -> end)
   site serve [-w|--watch]    Serve the built site; with -w, watch and rebuild
         [-p|--port <port>]   Port to listen on (default: 8080)
         [-o|--open]          Open the site in the browser
@@ -78,7 +81,6 @@ Site:
         [-j|--jobs <n>]      Number of build jobs (watch mode)
 
 Content:
-  move <up|down> <step> ...         Rename numbered wiki files
   member <new|ls|get|set|rm> ...    Manage wiki authors (name and url)
   help [command]                    Show this help
 
@@ -91,19 +93,19 @@ EOF
         local cmd="${1:-}"
         case "$cmd" in
             ""|help) _lemma_usage ;;
-            move) _lemma_usage_move ;;
             member) _lemma_usage_member ;;
             site)
                 case "${2:-}" in
                     "")
                         cat <<'EOF'
-Usage: lemma site <build|deploy|check|fix|serve> [options]
+Usage: lemma site <build|deploy|check|fix|serve|move> [options]
 
   site build   Build the site (see 'lemma help site build')
   site deploy  Upload the built site to object storage
   site check   Check links, code, diagram, index or syntax
   site fix     Fix links, code, diagram, index or syntax
   site serve   Serve the built site (see 'lemma help site serve')
+  site move    Shift numbered wiki filenames (see 'lemma help site move')
 EOF
                         ;;
                     build)
@@ -123,6 +125,7 @@ EOF
                     deploy) printf 'Usage: lemma site deploy\n' ;;
                     check) printf 'Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|all> [path] [--max <number>]\n' ;;
                     fix) printf 'Usage: lemma site fix <links|code|diagram|index|syntax|all> [path] [--max <number>]\n' ;;
+                    move) _lemma_usage_move ;;
                     serve)
                         cat <<'EOF'
 Usage: lemma site serve [-w|--watch] [-p|--port <port>] [-o|--open] [--no-open] [-j|--jobs <n>]
@@ -149,7 +152,7 @@ EOF
             install|uninstall)
                 printf 'Usage: lemma %s\n' "$cmd"
                 ;;
-            build|check|fix|rebuild|serve)
+            build|check|fix|rebuild|serve|move)
                 printf "error: 'lemma %s' moved to 'lemma site %s'.\n" "$cmd" "$cmd" >&2
                 return 1
                 ;;
@@ -210,6 +213,7 @@ EOF
                         _lemma_fix "$@"
                         ;;
                     serve)   _lemma_run_isolated _lemma_serve "$@" ;;
+                    move)    _lemma_move "$@" ;;
                     help|-h|--help) _lemma_help site "${1:-}" ;;
                     *)
                         printf "error: unknown site command '%s'.\n\n" "$sub" >&2
@@ -218,9 +222,8 @@ EOF
                         ;;
                 esac
                 ;;
-            move) _lemma_move "$@" ;;
             member) _lemma_run_isolated _lemma_member "$@" ;;
-            build|rebuild|check|fix|serve)
+            build|rebuild|check|fix|serve|move)
                 printf "error: 'lemma %s' moved to 'lemma site %s'.\n" "$cmd" "$cmd" >&2
                 return 1
                 ;;
@@ -247,7 +250,7 @@ EOF
         prev="${COMP_WORDS[COMP_CWORD-1]}"
 
         if (( COMP_CWORD == 1 )); then
-            COMPREPLY=( $(compgen -W "install update uninstall site move member help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "install update uninstall site member help" -- "$cur") )
             return 0
         fi
 
@@ -262,7 +265,7 @@ EOF
             site)
                 local subcmd="${COMP_WORDS[2]:-}"
                 if (( COMP_CWORD == 2 )); then
-                    COMPREPLY=( $(compgen -W "build deploy check fix serve" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "build deploy check fix move serve" -- "$cur") )
                     return 0
                 fi
                 case "$subcmd" in
@@ -290,6 +293,21 @@ EOF
                         fi
                         return 0
                         ;;
+                    move)
+                        if (( COMP_CWORD == 3 )); then
+                            COMPREPLY=( $(compgen -W "+1 -1 +2 -2 +5 -5" -- "$cur") )
+                            return 0
+                        fi
+                        if [[ "$prev" == "-f" || "$prev" == "--from" || "$prev" == "-t" || "$prev" == "--to" ]]; then
+                            COMPREPLY=( $(compgen -W "0 1 2 3 4 5 6 7 8 9 10" -- "$cur") )
+                            return 0
+                        fi
+                        if [[ "$cur" == -* ]]; then
+                            COMPREPLY=( $(compgen -W "-f --from -t --to" -- "$cur") )
+                            return 0
+                        fi
+                        return 0
+                        ;;
                     check|fix)
                         if (( COMP_CWORD == 3 )); then
                             COMPREPLY=( $(compgen -W "links code diagram index syntax skill terms all" -- "$cur") )
@@ -307,28 +325,6 @@ EOF
                         return 0
                         ;;
                 esac
-                return 0
-                ;;
-            move)
-                if (( COMP_CWORD == 2 )); then
-                    COMPREPLY=( $(compgen -W "up down" -- "$cur") )
-                    return 0
-                fi
-                if (( COMP_CWORD == 3 )); then
-                    COMPREPLY=( $(compgen -W "1 2 5 10" -- "$cur") )
-                    return 0
-                fi
-                case "$prev" in
-                    -f|--from|-t|--to)
-                        COMPREPLY=( $(compgen -W "0 1 2 3 4 5 6 7 8 9 10" -- "$cur") )
-                        return 0
-                        ;;
-                esac
-                if [[ "$cur" == -* ]]; then
-                    COMPREPLY=( $(compgen -W "-f --from -t --to" -- "$cur") )
-                    return 0
-                fi
-                _filedir 2>/dev/null || COMPREPLY=( $(compgen -f -- "$cur") )
                 return 0
                 ;;
             member)
@@ -368,7 +364,7 @@ EOF
                 return 0
                 ;;
             help)
-                COMPREPLY=( $(compgen -W "install update uninstall site move member" -- "$cur") )
+                COMPREPLY=( $(compgen -W "install update uninstall site member" -- "$cur") )
                 return 0
                 ;;
         esac

@@ -3,105 +3,65 @@
 __content__() {
 
     _lemma_usage_move() {
-        printf 'Usage: lemma move <up|down> <step> [-f|--from <y>] [-t|--to <z>] | [<file>]\n' >&2
+        printf 'Usage: lemma site move <+N|-N> [-f|--from <number>] [-t|--to <number>]\n' >&2
     }
 
     _lemma_move() {
-        if (( $# < 2 )); then
-            _lemma_usage_move
-            return 1
-        fi
+        local delta="" from="" to=""
 
-        local dir="$1"
-        local step="$2"
-        shift 2
-
-        if [[ "$dir" != "up" && "$dir" != "down" ]]; then
-            echo "Error: First argument after 'move' must be 'up' or 'down'."
-            return 1
-        fi
-
-        if ! [[ "$step" =~ ^[0-9]+$ ]]; then
-            echo "Error: Second argument (<step>) must be a positive integer."
-            return 1
-        fi
-
-        local from=""
-        local to=""
-        local single_file=""
-
-        while [[ $# -gt 0 ]]; do
+        while (( $# > 0 )); do
             case "$1" in
-                -f|--from)
-                    from=$((10#$2))
-                    shift 2
-                    ;;
-                -t|--to)
-                    to=$((10#$2))
-                    shift 2
-                    ;;
+                -f|--from) from="${2:-}"; shift 2 ;;
+                -t|--to) to="${2:-}"; shift 2 ;;
+                +[0-9]*|-[0-9]*)
+                    if [[ -n "$delta" ]]; then
+                        echo "Error: only one signed step (+N or -N) may be given." >&2
+                        return 1
+                    fi
+                    delta="$1"; shift ;;
+                --) shift; [[ -z "$delta" && $# -gt 0 ]] && { delta="$1"; shift; } ;;
                 *)
-                    single_file="$1"
-                    shift
+                    echo "Error: unexpected argument '$1'." >&2
+                    _lemma_usage_move
+                    return 1
                     ;;
             esac
         done
 
-        _lemma_mv() {
-            local f="$1"
-            if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
-                local num_str="${BASH_REMATCH[1]}"
-                local rest="${BASH_REMATCH[2]}"
-                local pad_len=${#num_str}
-                local num=$((10#$num_str))
-                local new_num
+        if [[ -z "$delta" ]]; then
+            _lemma_usage_move
+            return 1
+        fi
+        if ! [[ "$delta" =~ ^([+-])([0-9]+)$ ]]; then
+            echo "Error: step must be a signed integer such as +1 or -2." >&2
+            return 1
+        fi
+        local sign="${BASH_REMATCH[1]}"
+        local step=$((10#${BASH_REMATCH[2]}))
 
-                if [[ "$dir" == "up" ]]; then
-                    new_num=$((num + step))
-                else
-                    new_num=$((num - step))
-                    if (( new_num < 0 )); then
-                        echo "Warning: Skipping '$f' (resulting number $new_num would be negative)."
-                        return 1
-                    fi
-                fi
-
-                local new_name
-                new_name=$(printf "%0*d.%s" "$pad_len" "$new_num" "$rest")
-
-                if [[ "$f" != "$new_name" ]]; then
-                    if [[ -e "$new_name" ]]; then
-                        echo "Error: Target '$new_name' already exists! Aborting move for '$f'."
-                        return 1
-                    fi
-                    mv -v -- "$f" "$new_name"
-                fi
-            else
-                echo "Error: '$f' does not match the '<number>.<name>' pattern."
-                return 1
-            fi
-        }
-
-        if [[ -n "$single_file" ]]; then
-            if [[ ! -e "$single_file" ]]; then
-                echo "Error: File '$single_file' not found."
-                return 1
-            fi
-            _lemma_mv "$single_file"
-            return $?
+        if [[ -n "$from" ]] && ! [[ "$from" =~ ^[0-9]+$ ]]; then
+            echo "Error: --from must be a non-negative integer." >&2
+            return 1
+        fi
+        if [[ -n "$to" ]] && ! [[ "$to" =~ ^[0-9]+$ ]]; then
+            echo "Error: --to must be a non-negative integer." >&2
+            return 1
+        fi
+        from=$((10#${from:-0}))
+        [[ -n "$to" ]] && to=$((10#$to))
+        if [[ -n "$to" ]] && (( from > to )); then
+            echo "Error: --from ($from) cannot be greater than --to ($to)." >&2
+            return 1
         fi
 
-        local files=()
-        local min=""
-        local max=""
-
+        local -a files=() numbers=() targets=()
+        local f num
         shopt -s nullglob
         for f in [0-9]*.*; do
             if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
-                local num=$((10#${BASH_REMATCH[1]}))
+                num=$((10#${BASH_REMATCH[1]}))
                 files+=("$f")
-                if [[ -z "$min" ]] || (( num < min )); then min=$num; fi
-                if [[ -z "$max" ]] || (( num > max )); then max=$num; fi
+                numbers+=("$num")
             fi
         done
         shopt -u nullglob
@@ -111,41 +71,83 @@ __content__() {
             return 0
         fi
 
-        [[ -z "$from" ]] && from=$min
-        [[ -z "$to" ]] && to=$max
+        local min=""
+        local i
+        for i in "${numbers[@]}"; do
+            if [[ -z "$min" ]] || (( i < min )); then min=$i; fi
+        done
 
-        if (( from > to )); then
-            echo "Error: --from ($from) cannot be greater than --to ($to)."
-            return 1
-        fi
+        # With no --from, apply to all numbers; with --from but no --to, apply
+        # from that number to the end.
+        [[ -z "$from" || "$from" -lt "$min" ]] && from=$min
 
-        local target_files=()
-        for f in "${files[@]}"; do
-            if [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
-                local num=$((10#${BASH_REMATCH[1]}))
-                if (( num >= from && num <= to )); then
-                    target_files+=("$f")
-                fi
+        for i in "${!files[@]}"; do
+            num="${numbers[$i]}"
+            if (( num >= from )) && { [[ -z "$to" ]] || (( num <= to )); }; then
+                targets+=("${files[$i]}")
             fi
         done
 
-        if [[ ${#target_files[@]} -eq 0 ]]; then
-            echo "No files found in range $from to $to."
+        if [[ ${#targets[@]} -eq 0 ]]; then
+            echo "No files found in range ${from}${to:+ to $to}."
             return 0
         fi
 
-        local sorted_files=()
-        if [[ "$dir" == "up" ]]; then
-            IFS=$'\n' sorted_files=($(printf "%s\n" "${target_files[@]}" | sort -t. -k1,1nr))
+        # Increasing shifts the highest numbers first and decreasing shifts the
+        # lowest first, so a batch move never overwrites a file it is about to
+        # process.
+        local -a sorted=()
+        if [[ "$sign" == "+" ]]; then
+            IFS=$'\n' sorted=($(printf "%s\n" "${targets[@]}" | sort -t. -k1,1nr))
         else
-            IFS=$'\n' sorted_files=($(printf "%s\n" "${target_files[@]}" | sort -t. -k1,1n))
+            IFS=$'\n' sorted=($(printf "%s\n" "${targets[@]}" | sort -t. -k1,1n))
         fi
         unset IFS
 
-        for f in "${sorted_files[@]}"; do
-            _lemma_mv "$f"
+        local moved=0 failed=0
+        for f in "${sorted[@]}"; do
+            if ! [[ "$f" =~ ^([0-9]+)\.(.*)$ ]]; then
+                continue
+            fi
+            local num_str="${BASH_REMATCH[1]}"
+            local rest="${BASH_REMATCH[2]}"
+            local pad_len=${#num_str}
+            num=$((10#$num_str))
+            local new_num
+            if [[ "$sign" == "+" ]]; then
+                new_num=$((num + step))
+            else
+                new_num=$((num - step))
+                if (( new_num < 0 )); then
+                    echo "Warning: skipping '$f' (number would become negative)." >&2
+                    failed=$((failed + 1))
+                    continue
+                fi
+            fi
+
+            local new_name
+            new_name=$(printf "%0*d.%s" "$pad_len" "$new_num" "$rest")
+            if [[ "$f" == "$new_name" ]]; then
+                continue
+            fi
+            if [[ -e "$new_name" ]]; then
+                echo "Error: target '$new_name' already exists; skipping '$f'." >&2
+                failed=$((failed + 1))
+                continue
+            fi
+            if mv -v -- "$f" "$new_name"; then
+                moved=$((moved + 1))
+            else
+                failed=$((failed + 1))
+            fi
         done
+
+        printf 'Moved %d file(s)' "$moved"
+        (( failed > 0 )) && printf ' (%d skipped)' "$failed"
+        printf '.\n'
+        (( failed == 0 ))
     }
+
 
     _lemma_check() {
         local mode="$1"
