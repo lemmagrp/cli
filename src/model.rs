@@ -396,7 +396,8 @@ pub fn is_braced_block(line: &str, name: &str) -> bool {
     let Some(block) = inner.strip_prefix("block.") else {
         return false;
     };
-    block == name
+    let first = block.split(char::is_whitespace).next().unwrap_or(block);
+    block == name || (first == name && block.len() > first.len())
 }
 
 pub fn is_braced_end(line: &str) -> bool {
@@ -526,7 +527,8 @@ fn parse_block_payload(rest: &str) -> Option<String> {
         return None;
     }
     let inner = after[..end].trim();
-    let name = inner.strip_prefix("block.")?;
+    let rest = inner.strip_prefix("block.")?;
+    let name = rest.split(char::is_whitespace).next().unwrap_or(rest);
     if name.is_empty()
         || !name
             .bytes()

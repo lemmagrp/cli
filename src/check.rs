@@ -827,6 +827,144 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     out
 }
 
+fn code_body(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let t = rest.trim_start();
+        if let Some(after) = t.strip_prefix("::") {
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    rest.strip_prefix(' ').unwrap_or(rest)
+}
+
+fn is_code_continuation(body: &str) -> bool {
+    if body.starts_with(' ') || body.starts_with('\t') {
+        return true;
+    }
+    let t = body.trim_start();
+    [
+        "==", "=", "+", "-", "*", "/", "<<", ">>", "|", "&", ",", ")", "]", "}",
+        "and ", "or ", "then ", "else ", "is ", "in ", ".", ":=", "<=", ">=", "<",
+        ">",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p))
+}
+
+fn style_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+
+    let mut field = String::new();
+    let mut in_code = false;
+    let mut code_start = 0usize;
+    let mut code_count = 0usize;
+    let mut code_line = vec![false; block.len()];
+    let mut code_starts: Vec<usize> = Vec::new();
+
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            in_code = true;
+            code_start = idx;
+            code_count = 0;
+            code_starts.push(idx);
+            code_line[idx] = true;
+            continue;
+        }
+        if in_code {
+            code_line[idx] = true;
+            if m.prefix_count > 0 && is_braced_end(m.rest) {
+                in_code = false;
+                if (field == "given" || field == "idea") && code_count > 1 {
+                    out.push((
+                        code_start,
+                        format!(
+                            "block.code in '{}' has {} expressions; keep one expression per block",
+                            field, code_count
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if !is_code_continuation(code_body(line.text))
+                && !code_body(line.text).trim().is_empty()
+            {
+                code_count += 1;
+            }
+            continue;
+        }
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            field = field_name(m.rest).unwrap_or("").to_string();
+        }
+    }
+
+    for (idx, line) in block.iter().enumerate() {
+        if code_line[idx] {
+            continue;
+        }
+        let s = line.text;
+        let trimmed = s.trim_end();
+        if trimmed.ends_with("com:") {
+            let pos = trimmed.len() - 4;
+            let before_ok = pos == 0
+                || trimmed[..pos]
+                    .chars()
+                    .last()
+                    .map(|c| c.is_whitespace())
+                    .unwrap_or(false);
+            if before_ok {
+                out.push((
+                    idx,
+                    "clause ends with 'com'; use 'tal que'".to_string(),
+                ));
+            }
+        }
+        let mut search = 0usize;
+        let lower = s.to_lowercase();
+        while let Some(rel) = lower[search..].find("exibid") {
+            let pos = search + rel;
+            search = pos + 6;
+            let next_alpha = s[pos + 6..]
+                .chars()
+                .next()
+                .map(|c| c.is_alphabetic())
+                .unwrap_or(false);
+            let prev_alpha = s[..pos]
+                .chars()
+                .last()
+                .map(|c| c.is_alphabetic())
+                .unwrap_or(false);
+            if !next_alpha || prev_alpha {
+                continue;
+            }
+            let word = s[..pos]
+                .split(|c: char| !c.is_alphabetic())
+                .filter(|w| !w.is_empty())
+                .last()
+                .unwrap_or("")
+                .to_lowercase();
+            if word == "diagrama" {
+                continue;
+            }
+            if code_starts
+                .iter()
+                .any(|&c| c > idx && c <= idx + 2)
+            {
+                out.push((
+                    idx,
+                    "anaphoric reference to a code block; use {{expr:expressao-N:...}}".to_string(),
+                ));
+                break;
+            }
+        }
+    }
+
+    out
+}
+
 fn idea_code_block_equalities(def_lines: &[Line<'_>], def_start_line: usize) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut idea_start = None;
@@ -935,6 +1073,37 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
         for wf in &wikis {
             let rel = display_path(wf, &check_root, &target, is_single_file);
             let txt = read_text(wf);
+            let mut expr_ids: HashSet<String> = HashSet::new();
+            {
+                let ls = lines(&txt);
+                for line in &ls {
+                    let mut pos = 0usize;
+                    while let Some(rel_pos) = line.text[pos..].find("{{") {
+                        let start = pos + rel_pos;
+                        let after = start + 2;
+                        let Some(rel_end) = line.text[after..].find("}}") else {
+                            break;
+                        };
+                        let inner = line.text[after..after + rel_end].trim();
+                        if let Some(args) = inner.strip_prefix("block.code") {
+                            if let Some(id_pos) = args.find("id=") {
+                                let rest = args[id_pos + 3..].trim_start_matches(['"', '\'']);
+                                let end = rest
+                                    .find(|c: char| {
+                                        !(c.is_ascii_alphanumeric()
+                                            || matches!(c, '_' | '-' | '.'))
+                                    })
+                                    .unwrap_or(rest.len());
+                                let id = rest[..end].trim();
+                                if !id.is_empty() {
+                                    expr_ids.insert(id.to_string());
+                                }
+                            }
+                        }
+                        pos = after + rel_end + 2;
+                    }
+                }
+            }
             for (idx, line) in lines(&txt).iter().enumerate() {
                 let mut pos = 0usize;
                 while let Some(rel_pos) = line.text[pos..].find("{{") {
@@ -945,6 +1114,17 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
                     };
                     let end = after + rel_end;
                     let inner = &line.text[after..end];
+                    if let Some(rest) = inner.strip_prefix("expr:") {
+                        let target_id = rest.split(':').next().unwrap_or("").trim();
+                        if !target_id.is_empty() && !expr_ids.contains(target_id) {
+                            broken_refs.push((
+                                rel.clone(),
+                                idx + 1,
+                                "expr".to_string(),
+                                target_id.to_string(),
+                            ));
+                        }
+                    }
                     let kind = if inner.starts_with("def:") {
                         Some("def")
                     } else if inner.starts_with("diagram:") {
@@ -1256,6 +1436,13 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
             for span in find_def_blocks(&raw) {
                 let block = &ls[span.start_line..=span.end_line];
                 for (idx, msg) in skill_block_issues(block) {
+                    skill_issues.push((
+                        rel.clone(),
+                        span.start_line + idx + 1,
+                        msg,
+                    ));
+                }
+                for (idx, msg) in style_block_issues(block) {
                     skill_issues.push((
                         rel.clone(),
                         span.start_line + idx + 1,
