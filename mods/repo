@@ -372,6 +372,31 @@ __repo__() {
         # Deploying is implemented by the wiki tool: register an S3 target
         # from the MGC_* settings and let `wiki deploy` handle the incremental
         # upload (including deleting files removed from dist/).
+        local jobs=""
+
+        while (( $# > 0 )); do
+            case "$1" in
+                -j|--jobs)
+                    if (( $# < 2 )) || [[ -z "$2" ]]; then
+                        printf 'error: %s requires a number.\n' "$1" >&2
+                        return 1
+                    fi
+                    jobs="$2"; shift 2 ;;
+                --jobs=*)
+                    jobs="${1#*=}"; shift ;;
+                -h|--help)
+                    _lemma_help site deploy; return 0 ;;
+                *)
+                    printf "error: unknown deploy option '%s'.\n" "$1" >&2
+                    return 1 ;;
+            esac
+        done
+
+        if [[ -n "$jobs" ]] && ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+            printf "error: invalid jobs '%s'.\n" "$jobs" >&2
+            return 1
+        fi
+
         if [[ ! -d "$LEMMA_DIST_DIR" ]]; then
             printf '%s not found. Try `lemma site build`\n' "$LEMMA_DIST_DIR" >&2
             return 1
@@ -392,14 +417,19 @@ __repo__() {
                 "$LEMMA_MGC_REGION" "$LEMMA_MGC_ENDPOINT"
         } > "$env_tsv" || return 1
 
+        local -a deploy_args=(
+            deploy
+            --wiki "$LEMMA_WIKI"
+            --target publish
+            --dist "$LEMMA_DIST_DIR"
+            --config "$env_tsv"
+        )
+        [[ -n "$jobs" ]] && deploy_args+=(--jobs "$jobs")
+
         printf 'Deploying %s to %s/%s...\n' \
             "$LEMMA_DIST_DIR" "$LEMMA_MGC_BUCKET" "$LEMMA_MGC_DEST_DIR"
         WIKI_CACHE_DIR="$LEMMA_CACHE_DIR" \
-            "$builder" deploy \
-                --wiki "$LEMMA_WIKI" \
-                --target publish \
-                --dist "$LEMMA_DIST_DIR" \
-                --config "$env_tsv"
+            "$builder" "${deploy_args[@]}"
     }
 
 }

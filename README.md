@@ -82,7 +82,7 @@ lemma <command> [options]
 | `lemma site build -p` / `--publish` / `--polish` | Cold restore/build with minified publishable HTML |
 | `lemma site serve` | Serve the built site |
 | `lemma site serve -w` / `--watch` | Watch content and rebuild automatically |
-| `lemma site deploy` | Upload `dist/` to object storage (incremental, deletes removed files) |
+| `lemma site deploy [-j\|--jobs <n>]` | Upload `dist/` to object storage (incremental, deletes removed files) |
 | `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, or skill compliance |
 | `lemma site fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
 | `lemma site move <+N\|-N> [-f\|--from <n>] [-t\|--to <n>]` | Shift numbered wiki filenames up (`+N`) or down (`-N`) |
@@ -148,6 +148,9 @@ export MGC_OS_ACCESS_SECRET="..."
 ```
 
 Optional overrides: `MGC_BUCKET`, `MGC_DEST_DIR`, `MGC_REGION`.
+
+`-j/--jobs <n>` sets how many files are uploaded concurrently (default: the
+CPU count). `WIKI_DEPLOY_JOBS` takes precedence over the flag when set.
 
 ## Cloudflare Cache Purge
 
