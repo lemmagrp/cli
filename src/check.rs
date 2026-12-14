@@ -589,6 +589,87 @@ fn is_universal_item(body: &str) -> bool {
         .any(|p| lower.starts_with(p))
 }
 
+fn top_level_comma_positions(s: &str) -> Vec<usize> {
+    let masked = mask_markup(s);
+    let bytes = masked.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    for (i, b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => out.push(i),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn quantifier_declaration(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    let mut core = t;
+    for marker in [" com ", " tal que "] {
+        if let Some(pos) = lower.find(marker) {
+            core = &t[..pos];
+            break;
+        }
+    }
+    if clause_like(core) {
+        return false;
+    }
+    let core = core.trim_start();
+    let lower_core = core.to_ascii_lowercase();
+    if ["um ", "uma ", "uns ", "umas ", "todo ", "toda ", "todos ", "todas "]
+        .iter()
+        .any(|p| lower_core.starts_with(p))
+    {
+        return true;
+    }
+    let rest = if let Some(after) = core.strip_prefix('`') {
+        after.find('`').map(|i| &after[i + 1..])
+    } else if core.starts_with('(') {
+        core.find(')').map(|i| &core[i + 1..])
+    } else {
+        None
+    };
+    if let Some(rest) = rest {
+        let r = rest.trim_start().to_ascii_lowercase();
+        return r.is_empty()
+            || r.starts_with(',')
+            || ["em ", "no ", "na ", "nos ", "nas ", "que ", "com "]
+                .iter()
+                .any(|p| r.starts_with(p));
+    }
+    false
+}
+
+fn universal_continuation_issue(child: &str) -> Option<&'static str> {
+    for pos in top_level_comma_positions(child) {
+        let left = &child[..pos];
+        let right = &child[pos + 1..];
+        if quantifier_declaration(left) {
+            if quantifier_declaration(right) {
+                return Some(
+                    "universal item has quantified declarations in its nested subitem; include them in the universal header before ':'",
+                );
+            }
+            return Some(
+                "universal item starts its nested subitem with quantified variables; include them in the universal header before ':'",
+            );
+        }
+    }
+    if quantifier_declaration(child) {
+        return Some(
+            "universal item's nested subitem is a quantified declaration; include it in the universal header before ':'",
+        );
+    }
+    None
+}
+
 fn universal_item_issues(block: &[Line<'_>], idx: usize) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let m = marker_line(block[idx].text);
@@ -613,6 +694,10 @@ fn universal_item_issues(block: &[Line<'_>], idx: usize) -> Vec<(usize, String)>
                 .map(|c| c.is_ascii_digit())
                 .unwrap_or(false);
             if starts_item && child_indent > parent_indent {
+                let child_body = item_body(m2.rest);
+                if let Some(msg) = universal_continuation_issue(child_body) {
+                    out.push((j, msg.to_string()));
+                }
                 return out;
             }
         }
@@ -622,7 +707,7 @@ fn universal_item_issues(block: &[Line<'_>], idx: usize) -> Vec<(usize, String)>
         )];
     }
 
-    if body.contains(':') {
+    if mask_markup(body).contains(':') {
         out.push((
             idx,
             format!(
@@ -650,6 +735,684 @@ fn universal_item_issues(block: &[Line<'_>], idx: usize) -> Vec<(usize, String)>
             idx,
             "universal item has no nested subitem; end it with ':' and nest the continuation".to_string(),
         ));
+    }
+    out
+}
+
+fn is_list_item_rest(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    let bytes = rest.as_bytes();
+    if bytes.first().map(|b| *b == b'-' || *b == b'*').unwrap_or(false) {
+        return true;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && i < bytes.len() && bytes[i] == b'.'
+}
+
+fn has_nested_subitem(block: &[Line<'_>], idx: usize) -> bool {
+    let m = marker_line(block[idx].text);
+    if m.prefix_count == 0 {
+        return false;
+    }
+    let parent_is_field = m.prefix_count == 1 && is_field_line(m.rest);
+    let parent_prefix = m.prefix_count;
+    let parent_indent = item_indent(block[idx].text).unwrap_or(0);
+
+    let mut j = idx + 1;
+    while j < block.len() && block[j].text.trim().is_empty() {
+        j += 1;
+    }
+    if j >= block.len() {
+        return false;
+    }
+    let m2 = marker_line(block[j].text);
+    if m2.prefix_count == 0 || !is_list_item_rest(m2.rest) {
+        return false;
+    }
+    let child_indent = item_indent(block[j].text).unwrap_or(0);
+    if parent_is_field {
+        m2.prefix_count > parent_prefix
+            || (m2.prefix_count == parent_prefix && child_indent >= parent_indent)
+    } else {
+        child_indent > parent_indent
+    }
+}
+
+fn standalone_se_position(masked: &str) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let is_se = (bytes[i] == b's' || bytes[i] == b'S')
+            && (bytes[i + 1] == b'e' || bytes[i + 1] == b'E');
+        if !is_se {
+            i += 1;
+            continue;
+        }
+        let before_ok = if i == 0 {
+            true
+        } else {
+            let c = masked[..i].chars().last().unwrap();
+            !(c.is_alphanumeric() || c == '_' || c == '-')
+        };
+        let after_ok = if i + 2 >= masked.len() {
+            true
+        } else {
+            let c = masked[i + 2..].chars().next().unwrap();
+            !(c.is_alphanumeric() || c == '_' || c == '-')
+        };
+        let prev_word = masked[..i]
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|w| !w.is_empty())
+            .last()
+            .unwrap_or("")
+            .to_lowercase();
+        let pronoun_context = [
+            "não", "já", "também", "só", "que", "quando", "se", "sempre", "nunca",
+            "jamais", "ainda", "me", "te", "lhe", "nos", "vos", "lhes", "onde", "como",
+        ]
+        .contains(&prev_word.as_str());
+        if before_ok && after_ok && !pronoun_context {
+            return Some(i);
+        }
+        i += 2;
+    }
+    None
+}
+
+fn strip_equivalence_connector(tail: &str) -> &str {
+    let mut t = tail.trim_start();
+    if let Some(rest) = t.strip_prefix(',') {
+        t = rest.trim_start();
+    }
+    if let Some(rest) = t.strip_prefix("e somente se") {
+        t = rest.trim_start();
+        if let Some(rest) = t.strip_prefix(',') {
+            t = rest.trim_start();
+        }
+    }
+    t
+}
+
+fn only_parenthetical_then_colon(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('(') else {
+        return false;
+    };
+    let Some(close) = rest.find(')') else {
+        return false;
+    };
+    rest[close + 1..].trim() == ":"
+}
+
+enum ConditionalTail {
+    Proper,
+    MissingColon,
+    Inline,
+}
+
+fn classify_conditional_tail(tail: &str) -> ConditionalTail {
+    let t = strip_equivalence_connector(tail).trim();
+    if t == ":" || (t.ends_with(", então:") && t.len() > ", então:".len()) {
+        return ConditionalTail::Proper;
+    }
+    if only_parenthetical_then_colon(t) {
+        return ConditionalTail::Proper;
+    }
+    if t.is_empty() || t == "." {
+        return ConditionalTail::MissingColon;
+    }
+    ConditionalTail::Inline
+}
+
+fn predicate_word(word: &str) -> bool {
+    const PREDICATES: &[&str] = &[
+        "é", "são", "está", "estão", "era", "eram", "foi", "foram", "tem", "têm",
+        "há", "havia", "pertence", "pertencem", "satisfaz", "satisfazem", "vale",
+        "valem", "denota", "denotam", "define", "definem", "existe", "existem",
+        "ocorre", "ocorrem", "forma", "formam", "dá", "dão", "pode", "podem",
+        "deve", "devem", "faz", "fazem", "obtém", "obtêm", "identifica",
+        "identificam", "compõe", "compõem", "representa", "representam",
+        "contém", "contêm", "recebe", "recebem", "admite", "admitem", "possui",
+        "possuem", "chama", "chamam", "considera", "consideram", "torna",
+        "tornam", "resulta", "resultam", "consiste", "consistem", "equivale",
+        "equivalem", "implica", "implicam", "in", "is", "and", "or", "==",
+        "!=", "<", ">", "<=", ">=", "~",
+    ];
+    PREDICATES.contains(&word)
+}
+
+fn flow_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < s.len() {
+        if s[i..].starts_with("{{") {
+            if let Some(end_rel) = s[i + 2..].find("}}") {
+                let inner = &s[i + 2..i + 2 + end_rel];
+                let label = inner.rsplit(':').next().unwrap_or(inner);
+                out.push_str(label);
+                i += 2 + end_rel + 2;
+                continue;
+            }
+        }
+        let c = s[i..].chars().next().unwrap();
+        if c == '`' {
+            in_code = !in_code;
+            out.push(' ');
+        } else if in_code {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+        i += c.len_utf8();
+    }
+    out
+}
+
+fn clause_like(s: &str) -> bool {
+    let text = flow_text(s);
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| {
+            !(c.is_alphanumeric()
+                || c == '_'
+                || c == '='
+                || c == '<'
+                || c == '>'
+                || c == '!'
+                || c == '~')
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 2 {
+        return false;
+    }
+    words.iter().any(|w| predicate_word(w))
+}
+
+fn top_level_connectors(masked: &str) -> Vec<(usize, usize)> {
+    let lower = masked.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            if i + 2 < bytes.len()
+                && bytes[i] == b' '
+                && bytes[i + 1] == b'e'
+                && bytes[i + 2] == b' '
+            {
+                out.push((i, i + 3));
+                i += 3;
+                continue;
+            }
+            if i + 3 < bytes.len()
+                && bytes[i] == b' '
+                && bytes[i + 1] == b'o'
+                && bytes[i + 2] == b'u'
+                && bytes[i + 3] == b' '
+            {
+                out.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn strip_subordinate_tail(s: &str) -> &str {
+    let mut t = s;
+    for marker in [
+        ", quando ",
+        ", sempre que ",
+        ", caso ",
+        ", isto é, ",
+        ", isto é ",
+    ] {
+        if let Some(pos) = t.find(marker) {
+            t = &t[..pos];
+        }
+    }
+    t
+}
+
+fn starts_with_subordinator(s: &str) -> bool {
+    let lower = s.trim_start().to_ascii_lowercase();
+    ["quando ", "sempre que ", "caso ", "onde "]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+fn starts_gapped_complement(s: &str) -> bool {
+    let lower = s.trim_start().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("não ")
+        .or_else(|| lower.strip_prefix("nao "))
+        .unwrap_or(&lower);
+    let first = rest.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "a" | "o"
+            | "as"
+            | "os"
+            | "um"
+            | "uma"
+            | "uns"
+            | "umas"
+            | "com"
+            | "em"
+            | "no"
+            | "na"
+            | "nos"
+            | "nas"
+            | "ao"
+            | "aos"
+            | "pelo"
+            | "pela"
+            | "pelos"
+            | "pelas"
+            | "de"
+            | "do"
+            | "da"
+            | "dos"
+            | "das"
+    )
+}
+
+fn has_gapped_sentence_connector(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let Some(pos) = lower
+        .find(", isto é, ")
+        .or_else(|| lower.find(", isto é "))
+    else {
+        return false;
+    };
+    let main = &s[..pos];
+    let tail = &s[pos..];
+    let tail_connectors = top_level_connectors(&mask_markup(tail));
+    if tail_connectors.is_empty() {
+        return false;
+    }
+    let masked = mask_markup(main);
+    for (start, end) in top_level_connectors(&masked) {
+        let left = &main[..start];
+        let right = &main[end..];
+        if starts_with_subordinator(left) {
+            continue;
+        }
+        if !clause_like(left) || clause_like(right) || !starts_gapped_complement(right) {
+            continue;
+        }
+        let word = main[start..end].trim().to_ascii_lowercase();
+        if tail_connectors
+            .iter()
+            .any(|(ts, te)| tail[*ts..*te].trim().to_ascii_lowercase() == word)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_conjunction_before_formula(s: &str) -> bool {
+    let masked = mask_markup(s);
+    for (_start, end) in top_level_connectors(&masked) {
+        let right = s[end..].trim_start();
+        if right.starts_with("`(") || right.starts_with('(') {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_binary_sentence_connector(s: &str) -> bool {
+    if has_gapped_sentence_connector(s) {
+        return true;
+    }
+    let sentence = strip_subordinate_tail(s);
+    let masked = mask_markup(sentence);
+    for (start, end) in top_level_connectors(&masked) {
+        let left = &sentence[..start];
+        let right = &sentence[end..];
+        if starts_with_subordinator(left) || masked[..start].contains(',') {
+            continue;
+        }
+        if clause_like(left) && clause_like(right) {
+            return true;
+        }
+    }
+    false
+}
+
+fn definition_flow_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut field = "";
+    let mut in_code = false;
+    let mut code_prefix = 0usize;
+
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            in_code = true;
+            code_prefix = m.prefix_count;
+            continue;
+        }
+        if in_code {
+            if m.prefix_count == code_prefix && is_braced_end(m.rest) {
+                in_code = false;
+            }
+            continue;
+        }
+        if m.prefix_count == 0 {
+            continue;
+        }
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            field = field_name(m.rest).unwrap_or("");
+            if !matches!(field, "given" | "with" | "idea") {
+                continue;
+            }
+            let body = m.rest[field.len() + 1..].trim_start();
+            if body.is_empty() {
+                continue;
+            }
+            out.extend(flow_line_issues(block, idx, body));
+            continue;
+        }
+        if !matches!(field, "given" | "with" | "idea") {
+            continue;
+        }
+        let body = item_body(m.rest);
+        if body.is_empty() {
+            continue;
+        }
+        out.extend(flow_line_issues(block, idx, body));
+    }
+    out
+}
+
+fn flow_line_issues(
+    block: &[Line<'_>],
+    idx: usize,
+    body: &str,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let masked = mask_markup(body);
+    if let Some(pos) = standalone_se_position(&masked) {
+        let tail = &body[pos + 2..];
+        match classify_conditional_tail(tail) {
+            ConditionalTail::Proper => {
+                if !has_nested_subitem(block, idx) {
+                    out.push((
+                        idx,
+                        "sentence ending with 'se:' without a nested subitem; nest the condition as a subitem"
+                            .to_string(),
+                    ));
+                }
+            }
+            ConditionalTail::MissingColon => {
+                let msg = if has_nested_subitem(block, idx) {
+                    "sentence with 'se' is followed by a nested subitem but does not end with ':'"
+                } else {
+                    "sentence with 'se' does not end with ':' and has no nested subitem; end it with ':' and nest the condition"
+                };
+                out.push((idx, msg.to_string()));
+            }
+            ConditionalTail::Inline => out.push((
+                idx,
+                "sentence with 'se' continues on the same line; end it with ':' and put the condition in a subitem"
+                    .to_string(),
+            )),
+        }
+        return out;
+    }
+
+    if has_binary_sentence_connector(body) && !has_nested_subitem(block, idx) {
+        out.push((
+            idx,
+            "sentence is a conjunction or disjunction of two sentences; split it into subitems"
+                .to_string(),
+        ));
+    }
+    out
+}
+
+fn se_then_split_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count == 0 {
+            continue;
+        }
+        let line_body = item_body(m.rest).trim();
+        if line_body.starts_with("se ") && line_body.ends_with(", então:") {
+            out.push((
+                idx,
+                "single-condition 'se ... então' should use separate 'se:' and 'então:' items with bullet subitems"
+                    .to_string(),
+            ));
+            continue;
+        }
+        if line_body != "se:" {
+            continue;
+        }
+        let parent_indent = item_indent(line.text).unwrap_or(0);
+        let mut j = idx + 1;
+        while j < block.len() && block[j].text.trim().is_empty() {
+            j += 1;
+        }
+        if j >= block.len() {
+            continue;
+        }
+        let child_indent = item_indent(block[j].text).unwrap_or(0);
+        if child_indent <= parent_indent {
+            continue;
+        }
+
+        let mut child_count = 0usize;
+        let mut k = j;
+        while k < block.len() {
+            if block[k].text.trim().is_empty() {
+                k += 1;
+                continue;
+            }
+            let ind = item_indent(block[k].text).unwrap_or(0);
+            if ind < parent_indent {
+                break;
+            }
+            if ind == parent_indent {
+                break;
+            }
+            if ind == child_indent {
+                let m2 = marker_line(block[k].text);
+                let starts_item = m2
+                    .rest
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit() || c == '-' || c == '*')
+                    .unwrap_or(false);
+                if starts_item {
+                    child_count += 1;
+                }
+            }
+            k += 1;
+        }
+        let child_marker = marker_line(block[j].text).rest.trim_start();
+        let child_is_ordered = child_marker
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false);
+        if child_count == 1 && child_is_ordered {
+            out.push((
+                idx,
+                "single-condition 'se:' requires an unordered (bullet) condition subitem"
+                    .to_string(),
+            ));
+        }
+        if child_count == 1 && !child_is_ordered {
+            let child_text = child_marker
+                .trim_start_matches(['-', '*'])
+                .trim_start();
+            if has_binary_sentence_connector(child_text)
+                || has_conjunction_before_formula(child_text)
+            {
+                out.push((
+                    j,
+                    "single-condition 'se:' item contains a conjunction; split the conditions into ordered subitems"
+                        .to_string(),
+                ));
+            }
+        }
+        let child_body = item_body(marker_line(block[j].text).rest);
+        let has_inline_then = child_body.contains(", então");
+        let mut has_nested_consequence = false;
+        let mut t = j + 1;
+        while t < block.len() {
+            if block[t].text.trim().is_empty() {
+                t += 1;
+                continue;
+            }
+            let ind = item_indent(block[t].text).unwrap_or(0);
+            if ind <= parent_indent {
+                break;
+            }
+            if ind > child_indent {
+                has_nested_consequence = true;
+            }
+            t += 1;
+        }
+        let sibling_then_body = if t < block.len()
+            && item_indent(block[t].text) == Some(parent_indent)
+        {
+            Some(item_body(marker_line(block[t].text).rest).trim().to_string())
+        } else {
+            None
+        };
+        let sibling_then = sibling_then_body
+            .as_deref()
+            .map(|b| b.starts_with("então "))
+            .unwrap_or(false);
+        let sibling_then_block = sibling_then_body.as_deref() == Some("então:");
+
+        if child_count == 1
+            && (has_inline_then
+                || sibling_then
+                || (child_body.trim_end().ends_with(':') && has_nested_consequence))
+        {
+            out.push((
+                idx,
+                "single-condition 'se:' item should use separate 'se:' and 'então:' items with bullet subitems"
+                    .to_string(),
+            ));
+        } else if child_count > 1 && sibling_then {
+            out.push((
+                idx,
+                "multi-condition 'se:' item should put 'então' on its own item ending with ':' and nest the consequence"
+                    .to_string(),
+            ));
+        }
+        if child_count == 1 && sibling_then_block {
+            let mut u = t + 1;
+            while u < block.len() && block[u].text.trim().is_empty() {
+                u += 1;
+            }
+            if u < block.len() && item_indent(block[u].text) == Some(parent_indent + 4) {
+                let rest = marker_line(block[u].text).rest.trim_start();
+                let ordered = rest
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false);
+                if ordered {
+                    out.push((
+                        t,
+                        "single-condition 'então:' requires an unordered (bullet) consequence subitem"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn valendo_split_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count == 0 || !item_body(m.rest).trim_start().starts_with("valendo ") {
+            continue;
+        }
+        let mut prev = idx;
+        while prev > 0 {
+            prev -= 1;
+            if !block[prev].text.trim().is_empty() {
+                break;
+            }
+        }
+        if prev == idx {
+            continue;
+        }
+        let pm = marker_line(block[prev].text);
+        if pm.prefix_count == 0
+            || item_indent(block[prev].text) != item_indent(line.text)
+            || !item_body(pm.rest).trim_end().ends_with(':')
+        {
+            continue;
+        }
+        out.push((
+            idx,
+            "'valendo' continuation is split into its own item; merge it into the previous condition with ', isto é,'"
+                .to_string(),
+        ));
+    }
+    out
+}
+
+fn with_symbol_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut field = "";
+    let mut in_code = false;
+    let mut code_prefix = 0usize;
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            in_code = true;
+            code_prefix = m.prefix_count;
+            continue;
+        }
+        if in_code {
+            if m.prefix_count == code_prefix && is_braced_end(m.rest) {
+                in_code = false;
+            }
+            continue;
+        }
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            field = field_name(m.rest).unwrap_or("");
+            continue;
+        }
+        if field != "with" || m.prefix_count != 1 {
+            continue;
+        }
+        let body = item_body(m.rest);
+        if body.contains(":=") && !body.contains("{{def:") {
+            out.push((
+                idx,
+                "with symbol assignment is orphaned; add a link to the definition of the symbol/operation used"
+                    .to_string(),
+            ));
+        }
     }
     out
 }
@@ -760,6 +1523,16 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
             idea_text.push_str(line.text);
             idea_text.push(' ');
         }
+        let lower_value = value.to_ascii_lowercase();
+        let starts_with_article = ["o ", "a ", "os ", "as ", "um ", "uma ", "uns ", "umas ", "dois ", "duas "]
+            .iter()
+            .any(|prefix| lower_value.starts_with(prefix));
+        if !starts_with_article {
+            out.push((
+                idea.line_idx,
+                "idea must start with an article (O/A/Um/Uma) and the defined concept".to_string(),
+            ));
+        }
         if value.starts_with("O mesmo que ") {
             // synonym block
         } else if value.starts_with("Diz-se que ") {
@@ -823,6 +1596,11 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
             ));
         }
     }
+
+    out.extend(definition_flow_issues(block));
+    out.extend(se_then_split_issues(block));
+    out.extend(valendo_split_issues(block));
+    out.extend(with_symbol_link_issues(block));
 
     out
 }
