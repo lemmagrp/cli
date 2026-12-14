@@ -379,8 +379,458 @@ fn inside_emphasis(s: &str, pos: usize) -> bool {
     after.find('_').is_some()
 }
 
-fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+fn visible_text_for_expression_check(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    let mut in_code = false;
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        if c == '`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if in_code {
+            i += c.len_utf8();
+            continue;
+        }
+        if c == '{' && s[i..].starts_with("{{") {
+            if let Some(end_rel) = s[i + 2..].find("}}") {
+                let inner = &s[i + 2..i + 2 + end_rel];
+                if let Some(label) = inner.rsplit(':').next() {
+                    out.push_str(label);
+                }
+                i = i + 2 + end_rel + 2;
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+fn expression_only_issue(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_code = trimmed.contains('`');
+    let has_link = trimmed.contains("{{def:") || trimmed.contains("{{page:");
+    if !has_code && !has_link {
+        return None;
+    }
+    let visible = visible_text_for_expression_check(trimmed);
+    if visible.chars().any(|c| c.is_alphabetic()) {
+        return None;
+    }
+    let has_math = [
+        "==", "<<", ">>", "<=", ">=", "->", ":=", " is ", " in ", "=", "+", "-", "*", "/",
+    ]
+    .iter()
+    .any(|op| trimmed.contains(op));
+    if has_code && has_math {
+        Some(
+            "expression-only item; describe it in natural language and link the terms involved"
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+fn is_connector_body(body: &str) -> bool {
+    let lower = body.trim().to_lowercase();
+    [
+        "se:",
+        "então:",
+        "tal que:",
+        "tais que:",
+        "de modo que:",
+        "equivalentemente:",
+        "onde:",
+        "isto é:",
+        "para o qual:",
+        "para os quais:",
+        "para as quais:",
+        "cujo:",
+        "cuja:",
+        "cujos:",
+        "cujas:",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
+fn expression_only_idea_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
+    let mut in_idea = false;
+    let mut in_code = false;
+    let mut stack: Vec<(usize, bool)> = Vec::new();
+    let idea_connector = field_match(block, "idea", false)
+        .map(|field| is_connector_body(&field.value))
+        .unwrap_or(false);
+
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count == 0 {
+            continue;
+        }
+        if in_code {
+            if is_braced_end(m.rest) {
+                in_code = false;
+            }
+            continue;
+        }
+        if is_braced_block(m.rest, "code") {
+            in_code = true;
+            continue;
+        }
+        if is_field_line(m.rest) {
+            let name = field_name(m.rest).unwrap_or("");
+            in_idea = name == "idea";
+            stack.clear();
+            continue;
+        }
+        if !in_idea || !is_list_item_rest(m.rest) {
+            continue;
+        }
+
+        let body = item_body(m.rest);
+        let indent = item_indent(line.text).unwrap_or(0);
+        while stack.last().map(|(i, _)| *i >= indent).unwrap_or(false) {
+            stack.pop();
+        }
+        let parent_connector = stack
+            .last()
+            .map(|(_, connector)| *connector)
+            .unwrap_or(idea_connector);
+        if !parent_connector {
+            if let Some(msg) = expression_only_issue(body) {
+                out.push((idx, msg));
+            }
+        }
+        stack.push((indent, is_connector_body(body)));
+    }
+    out
+}
+
+struct TermIndexEntry {
+    term: String,
+    context: String,
+    reference: String,
+}
+
+struct TermIndex {
+    entries: Vec<TermIndexEntry>,
+}
+
+impl TermIndex {
+    fn nearest_reference(&self, term: &str, current_ctx: &str) -> Option<&str> {
+        let mut best: Option<(&TermIndexEntry, usize)> = None;
+        for entry in &self.entries {
+            if entry.term != term {
+                continue;
+            }
+            let score = common_context_prefix(&entry.context, current_ctx);
+            if best.map(|(_, s)| score > s).unwrap_or(true) {
+                best = Some((entry, score));
+            }
+        }
+        best.map(|(entry, _)| entry.reference.as_str())
+    }
+}
+
+fn common_context_prefix(a: &str, b: &str) -> usize {
+    let mut n = 0usize;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+fn build_term_index(wikis: &[PathBuf]) -> TermIndex {
+    let mut entries = Vec::new();
+    for wf in wikis {
+        let raw = read_text(wf);
+        let ls = lines(&raw);
+        for span in find_def_blocks(&raw) {
+            let block = &ls[span.start_line..=span.end_line];
+            let Some(term) = field_match(block, "term", false) else {
+                continue;
+            };
+            let Some(ctx) = field_match(block, "__context__", false) else {
+                continue;
+            };
+            let term_lower = term.value.trim().to_lowercase();
+            if term_lower.is_empty() {
+                continue;
+            }
+            let context = norm_ctx(&ctx.value);
+            entries.push(TermIndexEntry {
+                term: term_lower,
+                reference: format!("{}.{}", context, norm_slug(&term.value)),
+                context,
+            });
+        }
+    }
+    TermIndex { entries }
+}
+
+fn visible_segments(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut i = 0usize;
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        if c == '{' && s[i..].starts_with("{{") {
+            if let Some(end_rel) = s[i + 2..].find("}}") {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                i = i + 2 + end_rel + 2;
+                continue;
+            }
+        }
+        if c == '[' {
+            if let Some(close_rel) = s[i + 1..].find(']') {
+                let close = i + 1 + close_rel;
+                if s[close + 1..].starts_with('(') {
+                    if let Some(end_rel) = s[close + 2..].find(')') {
+                        if !current.is_empty() {
+                            out.push(std::mem::take(&mut current));
+                        }
+                        i = close + 2 + end_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if c == '`' {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            if let Some(end_rel) = s[i + 1..].find('`') {
+                i = i + 1 + end_rel + 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '_' || c == '*' {
+            if let Some(end_rel) = s[i + 1..].find(c) {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                i = i + 1 + end_rel + 1;
+                continue;
+            }
+        }
+        current.push(c);
+        i += c.len_utf8();
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn is_word_boundary(s: &str, pos: usize, len: usize) -> bool {
+    let before = s[..pos].chars().last();
+    let after = s[pos + len..].chars().next();
+    let ok_before = before
+        .map(|c| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(true);
+    let ok_after = after
+        .map(|c| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(true);
+    ok_before && ok_after
+}
+
+fn idea_word_allowed(word: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        "para", "todo", "toda", "todos", "todas", "existe", "existem", "e", "ou", "se",
+        "tal", "que", "um", "uma", "uns", "umas", "o", "a", "os", "as", "sobre", "pelos",
+        "pelas", "de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas", "por",
+        "pelo", "pela", "com", "sem", "sob", "entre", "até", "desde", "contra", "perante",
+        "após", "ante", "trás", "mas", "porém", "contudo", "todavia", "entretanto",
+        "portanto", "logo", "pois", "como", "quando", "enquanto", "porque", "embora",
+        "caso", "algum", "alguma", "alguns", "algumas", "nenhum", "nenhuma", "cada",
+        "outro", "outra", "outros", "outras", "mesmo", "mesma", "mesmos", "mesmas",
+        "qualquer", "quaisquer", "muito", "muita", "muitos", "muitas", "pouco", "pouca",
+        "poucos", "poucas", "mais", "menos", "tanto", "tanta", "tantos", "tantas",
+        "qual", "quais", "cujo", "cuja", "cujos", "cujas", "este", "esta", "estes",
+        "estas", "esse", "essa", "esses", "essas", "aquele", "aquela", "aqueles",
+        "aquelas", "isto", "isso", "aquilo", "ele", "ela", "eles", "elas", "eu", "tu",
+        "nós", "vós", "me", "te", "lhe", "lhes", "nos", "vos", "é", "são", "está",
+        "estão", "era", "eram", "foi", "foram", "ser", "estar", "ter", "tem", "têm",
+        "havia", "há", "pode", "podem", "deve", "devem", "faz", "fazem", "não", "sim",
+        "também", "apenas", "somente", "só", "já", "ainda", "onde", "assim", "então",
+        "aqui", "ali", "lá", "bem", "mal", "sempre", "nunca", "jamais", "talvez",
+        "quase", "aproximadamente", "seja", "sejam", "diz-se", "dizem-se", "chamado",
+        "chamada", "chamados", "chamadas", "sendo", "tendo", "havendo", "à", "ao",
+        "aos", "às", "dois", "duas", "três", "quatro", "cinco", "seis", "sete",
+        "oito", "nove", "dez", "tais", "demais", "ambos", "ambas", "exceto",
+        "salvo", "conforme", "segundo", "respectivamente", "além", "sua", "seu",
+        "suas", "seus", "primeiro", "primeira", "segundo", "segunda", "terceiro",
+        "terceira", "nem", "tampouco", "zero", "onze", "doze", "vinte", "cem", "mil", "jacobi",
+        "leibniz", "lie", "hochschild", "harrison", "chevalley-eilenberg",
+        "gerstenhaber", "poisson", "koszul", "gauss", "riemann", "weyl",
+        "clifford", "grassmann", "jordan", "malcev", "novikov", "zinbiel",
+        "dendriforme", "pre-lie", "batalin-vilkovisky", "bv",
+    ];
+    let w = word.to_lowercase();
+    if ALLOWED.contains(&w.as_str()) {
+        return true;
+    }
+    if w.contains('-') {
+        return w.split('-').all(|part| ALLOWED.contains(&part));
+    }
+    false
+}
+
+fn idea_vocabulary_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let Some(idea) = field_match(block, "idea", false) else {
+        return out;
+    };
+    let mut idea_end = block.len();
+    for (idx, line) in block.iter().enumerate().skip(idea.line_idx + 1) {
+        let m = marker_line(line.text);
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            idea_end = idx;
+            break;
+        }
+    }
+
+    let mut in_code = false;
+    for (idx, line) in block.iter().enumerate().take(idea_end).skip(idea.line_idx) {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            in_code = true;
+            continue;
+        }
+        if in_code {
+            if m.prefix_count > 0 && is_braced_end(m.rest) {
+                in_code = false;
+            }
+            continue;
+        }
+        let text = if idx == idea.line_idx {
+            m.rest.strip_prefix("idea:").unwrap_or(m.rest)
+        } else if m.prefix_count > 0 {
+            m.rest
+        } else {
+            line.text.trim_start()
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        for segment in visible_segments(text) {
+            let mut word = String::new();
+            for c in segment.chars().chain(std::iter::once(' ')) {
+                if c.is_alphabetic() || c == '-' {
+                    word.push(c);
+                } else if !word.is_empty() {
+                    let w = word.to_lowercase();
+                    if w.chars().count() <= 1 || w.chars().all(|c| c == '-') {
+                        word.clear();
+                        continue;
+                    }
+                    if !idea_word_allowed(&w) && seen.insert(w.clone()) {
+                        out.push((
+                            idx,
+                            format!(
+                                "word '{}' in idea is not linked; link it to a definition or remove it",
+                                w
+                            ),
+                        ));
+                    }
+                    word.clear();
+                }
+            }
+        }
+    }
+    out
+}
+
+fn idea_reference_issues(block: &[Line<'_>], index: &TermIndex) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let Some(idea) = field_match(block, "idea", false) else {
+        return out;
+    };
+    let current_ctx = field_match(block, "__context__", false)
+        .map(|f| norm_ctx(&f.value))
+        .unwrap_or_default();
+    let own_term = field_match(block, "term", false)
+        .map(|f| f.value.trim().to_lowercase())
+        .unwrap_or_default();
+
+    let mut idea_end = block.len();
+    for (idx, line) in block.iter().enumerate().skip(idea.line_idx + 1) {
+        let m = marker_line(line.text);
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            idea_end = idx;
+            break;
+        }
+    }
+
+    let mut in_code = false;
+    for (idx, line) in block.iter().enumerate().take(idea_end).skip(idea.line_idx) {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            in_code = true;
+            continue;
+        }
+        if in_code {
+            if m.prefix_count > 0 && is_braced_end(m.rest) {
+                in_code = false;
+            }
+            continue;
+        }
+        let text = if idx == idea.line_idx {
+            m.rest.strip_prefix("idea:").unwrap_or(m.rest)
+        } else if m.prefix_count > 0 {
+            m.rest
+        } else {
+            line.text.trim_start()
+        };
+
+        let mut seen: HashSet<String> = HashSet::new();
+        for segment in visible_segments(text) {
+            let lower = segment.to_lowercase();
+            for entry in &index.entries {
+                if entry.term == own_term || seen.contains(&entry.term) {
+                    continue;
+                }
+                let mut search = 0usize;
+                while let Some(rel) = lower[search..].find(&entry.term) {
+                    let pos = search + rel;
+                    search = pos + entry.term.len();
+                    if is_word_boundary(&lower, pos, entry.term.len()) {
+                        let reference = index
+                            .nearest_reference(&entry.term, &current_ctx)
+                            .unwrap_or(&entry.reference);
+                        seen.insert(entry.term.clone());
+                        out.push((
+                            idx,
+                            format!(
+                                "unlinked referenciable term '{}' in idea; link it to {{{{def:{}}}}}",
+                                entry.term, reference
+                            ),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = expression_only_idea_issues(block);
     let mut active = "";
     for (idx, line) in block.iter().enumerate() {
         let m = marker_line(line.text);
@@ -474,6 +924,60 @@ fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
                         "unlinked term '{}'; link it to its definition",
                         term
                     ),
+                ));
+            }
+        }
+
+        for term in ["satisfazem", "satisfaz", "valem", "vale"] {
+            let mut search = 0usize;
+            while let Some(rel) = masked[search..].find(term) {
+                let pos = search + rel;
+                search = pos + term.len();
+                if pos > 0 {
+                    let prev = masked[..pos].chars().last().unwrap();
+                    if prev.is_alphanumeric() || prev == '_' {
+                        continue;
+                    }
+                }
+                if pos + term.len() < masked.len() {
+                    let next = masked[pos + term.len()..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' {
+                        continue;
+                    }
+                }
+                if containing_link(s, pos).is_some() {
+                    continue;
+                }
+                out.push((
+                    idx,
+                    format!("unlinked term '{}'; link it to its definition", term),
+                ));
+            }
+        }
+
+        for term in ["satisfazem", "satisfaz", "valem", "vale"] {
+            let mut search = 0usize;
+            while let Some(rel) = masked[search..].find(term) {
+                let pos = search + rel;
+                search = pos + term.len();
+                if pos > 0 {
+                    let prev = masked[..pos].chars().last().unwrap();
+                    if prev.is_alphanumeric() || prev == '_' {
+                        continue;
+                    }
+                }
+                if pos + term.len() < masked.len() {
+                    let next = masked[pos + term.len()..].chars().next().unwrap();
+                    if next.is_alphanumeric() || next == '_' {
+                        continue;
+                    }
+                }
+                if containing_link(s, pos).is_some() {
+                    continue;
+                }
+                out.push((
+                    idx,
+                    format!("unlinked term '{}'; link it to its definition", term),
                 ));
             }
         }
@@ -1417,6 +1921,48 @@ fn with_symbol_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     out
 }
 
+fn uniqueness_phrase_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    let mut code_prefix = 0usize;
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            in_code = true;
+            code_prefix = m.prefix_count;
+            continue;
+        }
+        if in_code {
+            if m.prefix_count == code_prefix && is_braced_end(m.rest) {
+                in_code = false;
+            }
+            continue;
+        }
+        let s = line.text;
+        let lower = s.to_lowercase();
+        for (needle, word_offset) in [
+            ("existe um único ", "existe um ".len()),
+            ("existe uma única ", "existe uma ".len()),
+        ] {
+            let Some(pos) = lower.find(needle) else {
+                continue;
+            };
+            let word_pos = pos + word_offset;
+            let linked = containing_link(s, word_pos).is_some();
+            let has_relation = s[pos..].contains(" a menos de {{def:");
+            if !linked || !has_relation {
+                out.push((
+                    idx,
+                    "phrase 'existe um único' must link 'único' and the uniqueness relation with 'a menos de ...'"
+                        .to_string(),
+                ));
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (idx, line) in block.iter().enumerate() {
@@ -1600,6 +2146,7 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     out.extend(definition_flow_issues(block));
     out.extend(se_then_split_issues(block));
     out.extend(valendo_split_issues(block));
+    out.extend(uniqueness_phrase_issues(block));
     out.extend(with_symbol_link_issues(block));
 
     out
@@ -1743,6 +2290,76 @@ fn style_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     out
 }
 
+fn simple_composition_equality(s: &str) -> bool {
+    let t = s.trim();
+    if !t.starts_with('(') || !t.contains("<<") {
+        return false;
+    }
+    let split = t
+        .find(" == ")
+        .map(|p| (p, 4))
+        .or_else(|| t.find(" is ").map(|p| (p, 4)));
+    let Some((pos, len)) = split else {
+        return false;
+    };
+    let left = t[..pos].trim();
+    let right = t[pos + len..].trim();
+    left.starts_with('(')
+        && left.ends_with(')')
+        && left.matches("<<").count() == 1
+        && !right.is_empty()
+        && !right
+            .chars()
+            .any(|c| c.is_whitespace() || c == '(' || c == ')')
+}
+
+fn idea_code_block_composition_candidates(
+    def_lines: &[Line<'_>],
+    def_start_line: usize,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut idea_start = None;
+    for (idx, line) in def_lines.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count == 1 && m.rest.starts_with("idea:") {
+            idea_start = Some(idx);
+            break;
+        }
+    }
+    let Some(mut i) = idea_start else {
+        return out;
+    };
+    let mut idea_end = def_lines.len();
+    for (idx, line) in def_lines.iter().enumerate().skip(i + 1) {
+        let m = marker_line(line.text);
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            idea_end = idx;
+            break;
+        }
+    }
+    while i < idea_end {
+        let m = marker_line(def_lines[i].text);
+        if !(m.prefix_count > 0 && is_braced_block(m.rest, "code")) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < idea_end {
+            let m2 = marker_line(def_lines[j].text);
+            if m2.prefix_count > 0 && is_braced_end(m2.rest) {
+                break;
+            }
+            let content = code_body(def_lines[j].text);
+            if simple_composition_equality(content) {
+                out.push((def_start_line + j + 1, content.trim().to_string()));
+            }
+            j += 1;
+        }
+        i = j + 1;
+    }
+    out
+}
+
 fn idea_code_block_equalities(def_lines: &[Line<'_>], def_start_line: usize) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut idea_start = None;
@@ -1806,6 +2423,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
     let content_root = find_content_root(&target);
     let defs_root = find_defs_root(&target);
     let wikis = target_wikis(&target, is_single_file);
+    let term_index = build_term_index(&wikis);
 
     let mut broken_refs: Vec<(String, usize, String, String)> = Vec::new();
     let mut index_issues: Vec<(String, usize, String)> = Vec::new();
@@ -1815,6 +2433,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
     let mut diagram_candidates: Vec<(String, usize, String)> = Vec::new();
     let mut skill_issues: Vec<(String, usize, String)> = Vec::new();
     let mut term_issues: Vec<(String, usize, String)> = Vec::new();
+    let mut idea_vocab_issues: Vec<(String, usize, String)> = Vec::new();
 
     println!("Check mode: {} | Target: {}", mode, target.display());
 
@@ -2236,6 +2855,31 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
         }
     }
 
+    if mode == "idea" {
+        for wf in &wikis {
+            if is_skipped_doc(wf, is_single_file) {
+                continue;
+            }
+            let rel = display_path(wf, &check_root, &target, is_single_file);
+            let raw = read_text(wf);
+            let ls = lines(&raw);
+            for span in find_def_blocks(&raw) {
+                let block = &ls[span.start_line..=span.end_line];
+                for (idx, msg) in idea_vocabulary_issues(block) {
+                    idea_vocab_issues.push((
+                        rel.clone(),
+                        span.start_line + idx + 1,
+                        msg,
+                    ));
+                }
+            }
+        }
+        println!("Idea vocabulary issues: {}", idea_vocab_issues.len());
+        for (rel, lno, msg) in &idea_vocab_issues {
+            println!("  [idea] {}:{} -> {}", rel, lno, msg);
+        }
+    }
+
     if mode == "terms" || mode == "all" {
         for wf in &wikis {
             if is_skipped_doc(wf, is_single_file) {
@@ -2247,6 +2891,13 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
             for span in find_def_blocks(&raw) {
                 let block = &ls[span.start_line..=span.end_line];
                 for (idx, msg) in term_link_issues(block) {
+                    term_issues.push((
+                        rel.clone(),
+                        span.start_line + idx + 1,
+                        msg,
+                    ));
+                }
+                for (idx, msg) in idea_reference_issues(block, &term_index) {
                     term_issues.push((
                         rel.clone(),
                         span.start_line + idx + 1,
@@ -2389,6 +3040,11 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
                     for (lno, msg) in idea_code_block_equalities(&def_lines, def_start_line) {
                         diagram_candidates.push((rel.clone(), lno, msg));
                     }
+                    for (lno, msg) in
+                        idea_code_block_composition_candidates(&def_lines, def_start_line)
+                    {
+                        diagram_candidates.push((rel.clone(), lno, msg));
+                    }
                 }
 
                 if has_diag {
@@ -2462,6 +3118,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
         || !syntax_issues.is_empty()
         || !skill_issues.is_empty()
         || !term_issues.is_empty()
+        || !idea_vocab_issues.is_empty()
         || !long_inline_exprs.is_empty()
         || !diagram_issues.is_empty()
         || !diagram_candidates.is_empty();
