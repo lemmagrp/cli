@@ -198,6 +198,7 @@ __repo__() {
 
     _lemma_build() {
         _lemma_require_omni || return 1
+        _lemma_refresh_wiki_builder || return 1
         local -a extra=(--no-minify)
         case "${1:-}" in
             -s|--soft)
@@ -402,6 +403,8 @@ __repo__() {
             return 1
         fi
         _lemma_require_deploy_env || return 1
+
+        _lemma_refresh_wiki_builder || return 1
 
         local builder="$LEMMA_WIKI_TOOL/bin/builder"
         if [[ ! -x "$builder" ]]; then

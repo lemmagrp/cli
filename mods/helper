@@ -130,6 +130,24 @@ _lemma_run_isolated() {
     ' lemma "$LEMMA_INIT_PATH" "$LEMMA_ROOT" "$fn" "$@"
 }
 
+_lemma_refresh_wiki_builder() {
+    local builder="$LEMMA_WIKI_TOOL/bin/builder"
+    [[ -x "$builder" ]] || return 0
+    [[ -f "$LEMMA_WIKI_TOOL/src/main.rs" ]] || return 0
+    [[ -n "$(find "$LEMMA_WIKI_TOOL/src" -type f -newer "$builder" -print -quit 2>/dev/null)" ]] || return 0
+
+    if ! command -v rustc >/dev/null 2>&1; then
+        printf 'warning: the wiki builder is older than its sources, but rustc is missing; using it as is.\n' >&2
+        return 0
+    fi
+
+    printf 'log: recompiling the wiki builder...\n'
+    mkdir -p "$LEMMA_WIKI_TOOL/bin" || return 1
+    rustc -C opt-level=3 -C strip=debuginfo --edition=2021 \
+        "$LEMMA_WIKI_TOOL/src/main.rs" -o "$builder" || return 1
+    chmod +x "$builder" || return 1
+}
+
 _lemma_require_deploy_env() {
     if [[ -z "${MGC_OS_ACCESS_ID:-}" ]]; then
         printf 'error: MGC_OS_ACCESS_ID not set\n' >&2

@@ -151,6 +151,8 @@ Optional overrides: `MGC_BUCKET`, `MGC_DEST_DIR`, `MGC_REGION`.
 
 `-j/--jobs <n>` sets how many files are uploaded concurrently (default: the
 CPU count). `WIKI_DEPLOY_JOBS` takes precedence over the flag when set.
+`lemma` recompiles `wiki`'s Rust builder when its sources are newer than the
+installed binary, so the flag takes effect after a wiki update.
 
 ## Cloudflare Cache Purge
 
