@@ -51,6 +51,7 @@ __lemma__() {
     __load script repo    --from "$_LEMMA_DIR/mods"
     __load script content --from "$_LEMMA_DIR/mods"
     __load script member  --from "$_LEMMA_DIR/mods"
+    __load script infra   --from "$_LEMMA_DIR/mods"
 
     _lemma_usage() {
         cat <<'EOF'
@@ -82,9 +83,12 @@ Site:
 
 Content:
   member <new|ls|get|set|rm> ...    Manage wiki authors (name and url)
+
+Infra:
+  infra cache purge [options]       Purge the Cloudflare cache for the site domain
   help [command]                    Show this help
 
-Check modes: links, code, diagram, index, syntax, skill, terms, all
+Check modes: links, code, diagram, index, syntax, skill, terms, idea, all
 Fix modes: links, code, diagram, index, syntax, all
 EOF
     }
@@ -139,6 +143,25 @@ EOF
                         _lemma_help site >&2
                         return 1
                         ;;
+                esac
+                ;;
+            infra)
+                case "${2:-}" in
+                    "")
+                        _lemma_usage_infra ;;
+                    cache)
+                        case "${3:-}" in
+                            ""|purge) _lemma_usage_cache_purge ;;
+                            *)
+                                printf "error: unknown infra cache command '%s'.\n" "$3" >&2
+                                _lemma_usage_infra >&2
+                                return 1 ;;
+                        esac
+                        ;;
+                    *)
+                        printf "error: unknown infra command '%s'.\n" "$2" >&2
+                        _lemma_usage_infra >&2
+                        return 1 ;;
                 esac
                 ;;
             update)
@@ -223,6 +246,7 @@ EOF
                 esac
                 ;;
             member) _lemma_run_isolated _lemma_member "$@" ;;
+            infra) _lemma_infra "$@" ;;
             build|rebuild|check|fix|serve|move)
                 printf "error: 'lemma %s' moved to 'lemma site %s'.\n" "$cmd" "$cmd" >&2
                 return 1
@@ -250,7 +274,7 @@ EOF
         prev="${COMP_WORDS[COMP_CWORD-1]}"
 
         if (( COMP_CWORD == 1 )); then
-            COMPREPLY=( $(compgen -W "install update uninstall site member help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "install update uninstall site member infra help" -- "$cur") )
             return 0
         fi
 
@@ -363,8 +387,29 @@ EOF
                 esac
                 return 0
                 ;;
+            infra)
+                local subcmd="${COMP_WORDS[2]:-}"
+                if (( COMP_CWORD == 2 )); then
+                    COMPREPLY=( $(compgen -W "cache" -- "$cur") )
+                    return 0
+                fi
+                case "$subcmd" in
+                    cache)
+                        if (( COMP_CWORD == 3 )); then
+                            COMPREPLY=( $(compgen -W "purge" -- "$cur") )
+                            return 0
+                        fi
+                        if [[ "$cur" == -* ]]; then
+                            COMPREPLY=( $(compgen -W "-d --domain -z --zone -u --url --everything -n --dry-run" -- "$cur") )
+                            return 0
+                        fi
+                        return 0
+                        ;;
+                esac
+                return 0
+                ;;
             help)
-                COMPREPLY=( $(compgen -W "install update uninstall site member" -- "$cur") )
+                COMPREPLY=( $(compgen -W "install update uninstall site member infra" -- "$cur") )
                 return 0
                 ;;
         esac

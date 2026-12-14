@@ -1,0 +1,98 @@
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Response {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Performs an HTTP request through `curl`, keeping credentials out of the
+/// process arguments by writing them to a private temporary config file.
+pub fn request(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> Result<Response, String> {
+    let path = temp_path();
+    let mut config = String::new();
+    config.push_str("silent\nshow-error\nlocation\ngloboff\n");
+    config.push_str(&format!("request = {}\n", quote(method)));
+    config.push_str(&format!("url = {}\n", quote(url)));
+    config.push_str("write-out = \"\\n%{http_code}\"\n");
+    for (name, value) in headers {
+        let header = format!("{}: {}", name, value);
+        config.push_str(&format!("header = {}\n", quote(&header)));
+    }
+    if let Some(payload) = body {
+        config.push_str(&format!("data = {}\n", quote(payload)));
+    }
+
+    let write_result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| {
+            file.write_all(config.as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&path);
+        return Err(format!("could not write the curl configuration: {}", err));
+    }
+
+    let output = Command::new("curl")
+        .arg("--config")
+        .arg(&path)
+        .output();
+    let _ = fs::remove_file(&path);
+
+    let output = output.map_err(|err| format!("could not run curl: {}", err))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if message.is_empty() {
+            format!("curl exited with {}", output.status)
+        } else {
+            message
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (body, code) = match stdout.rsplit_once('\n') {
+        Some((body, code)) => (body.to_string(), code.trim()),
+        None => (stdout.to_string(), ""),
+    };
+    let status = code
+        .parse::<u16>()
+        .map_err(|_| "curl did not report an HTTP status".to_string())?;
+    Ok(Response { status, body })
+}
+
+fn temp_path() -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("lemma-curl-{}-{}.conf", std::process::id(), nanos))
+}
+
+fn quote(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}

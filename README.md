@@ -25,7 +25,8 @@ mods/helper     Shared configuration, conf generation, core runner, and executio
 mods/repo       Install, update, site build/deploy, and serve commands
 mods/content    site check, site fix, and site move commands
 mods/member     Wiki author (member) management
-src/            Rust core for check/fix diagnostics and prompt generation
+mods/infra      Cloudflare infrastructure commands (cache purge)
+src/            Rust core for check/fix diagnostics, prompts, and Cloudflare API calls
 bin/core        Prebuilt Rust core binary
 ```
 
@@ -86,12 +87,17 @@ lemma <command> [options]
 | `lemma site fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
 | `lemma site move <+N\|-N> [-f\|--from <n>] [-t\|--to <n>]` | Shift numbered wiki filenames up (`+N`) or down (`-N`) |
 | `lemma member new\|ls\|get\|set\|rm` | Manage wiki authors (`name` and `url`) |
+| `lemma infra cache purge [-d\|--domain <domain>] [-z\|--zone <id>] [-u\|--url <url>] [-n\|--dry-run]` | Purge the Cloudflare cache for the site domain |
 | `lemma help [command]` | Show help |
 
-Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `all`.
+Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `idea`, `all`.
 Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
 `lemma site check diagram` verifies diagram structure and also reports expressions in `idea:`/`details:` that look diagrammable but whose definition has no diagram.
+
+`lemma site check terms` also flags expression-only items under universal quantifiers in `idea:`; these should be stated in natural language with links to the terms involved. It builds an index of every defined term and requires each referenciable term appearing in `idea:` to be linked; function words, code spans, emphasis, and Markdown links are ignored.
+
+`lemma site check idea` enforces the stricter vocabulary rule: in `:: idea:`, only function words may appear without a link. The check ignores links, code spans, emphasis, and Markdown links, and reports every remaining content word. It is a dedicated mode because the existing corpus still contains a large backlog of definitions to migrate.
 
 ## Move Options
 
@@ -143,11 +149,45 @@ export MGC_OS_ACCESS_SECRET="..."
 
 Optional overrides: `MGC_BUCKET`, `MGC_DEST_DIR`, `MGC_REGION`.
 
+## Cloudflare Cache Purge
+
+`lemma infra cache purge` clears the Cloudflare edge cache for the site's
+domain (default `lemmagrp.com`, or the project's `WIKI_DOMAIN`).
+
+```bash
+export CLOUDFLARE_API_TOKEN="..."   # token with the Cache Purge permission
+lemma infra cache purge
+```
+
+Without options the whole zone is purged. To purge selected URLs instead:
+
+```bash
+lemma infra cache purge \
+  -u https://lemmagrp.com/index.html \
+  -u https://lemmagrp.com/defs.html
+```
+
+Other options:
+
+```bash
+lemma infra cache purge --dry-run          # show the plan without calling Cloudflare
+lemma infra cache purge -d example.com     # target another domain
+lemma infra cache purge -z <zone-id>       # skip the zone lookup
+```
+
+The zone id is resolved from the domain unless `--zone` or
+`CLOUDFLARE_ZONE_ID` is set. The lookup needs the `Zone:Read` permission;
+with a purge-only token, set the zone id explicitly.
+`CLOUDFLARE_EMAIL` plus `CLOUDFLARE_API_KEY`
+can be used instead of an API token, and `CLOUDFLARE_API_URL` overrides the
+API base URL. The API call is made by the Rust core through `curl`, keeping
+the credentials out of the process arguments.
+
 # Requirements
 
 - `bash` >= 4
 - `git`
-- `curl` (for `site deploy`)
+- `curl` (for `site deploy` and `infra cache purge`)
 - `rustc` (used to compile the wiki builder/server and the lemma Rust core when needed)
 
 # Migration from `.lemma`

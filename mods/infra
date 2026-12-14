@@ -1,0 +1,176 @@
+#! /bin/bash
+
+__infra__() {
+    _lemma_usage_infra() {
+        cat <<'EOF'
+Usage: lemma infra <group> <command> [options]
+
+Cloudflare infrastructure for the lemma site.
+
+  infra cache purge [options]   Purge the Cloudflare cache for the site domain
+
+Run 'lemma help infra cache purge' for the purge options.
+EOF
+    }
+
+    _lemma_usage_cache_purge() {
+        cat <<'EOF'
+Usage: lemma infra cache purge [options]
+
+Purge the Cloudflare cache for the site domain (default: lemmagrp.com).
+Without --url, the whole zone is purged.
+
+  -d, --domain <domain>   Zone/domain to purge (default: WIKI_DOMAIN or lemmagrp.com)
+  -z, --zone <id>         Cloudflare zone id (default: CLOUDFLARE_ZONE_ID)
+  -u, --url <url>         Purge only this URL (repeatable; default: everything)
+      --everything        Purge the whole zone (default)
+  -n, --dry-run           Show what would be purged without calling Cloudflare
+  -h, --help              Show this help
+
+Environment:
+  CLOUDFLARE_API_TOKEN    API token with the "Cache Purge" permission
+  CLOUDFLARE_ZONE_ID      Optional zone id; looked up from the domain when unset
+  CLOUDFLARE_API_URL      Optional API base URL
+  CLOUDFLARE_EMAIL        Email, for the legacy global API key
+  CLOUDFLARE_API_KEY      Global API key, used only when no token is set
+
+The zone lookup needs the Zone:Read permission; with a purge-only token,
+set CLOUDFLARE_ZONE_ID or pass --zone.
+
+Examples:
+  lemma infra cache purge
+  lemma infra cache purge -u https://lemmagrp.com/index.html
+  lemma infra cache purge -d example.com -z 0123456789abcdef
+  lemma infra cache purge --dry-run
+EOF
+    }
+
+    _lemma_infra_cache_purge() {
+        local domain="" zone="" dry_run=0 everything=0
+        local -a urls=()
+
+        while (( $# > 0 )); do
+            case "$1" in
+                -d|--domain)
+                    if (( $# < 2 )) || [[ -z "$2" ]]; then
+                        printf 'error: %s requires a domain.\n' "$1" >&2
+                        return 1
+                    fi
+                    domain="$2"; shift 2 ;;
+                --domain=*)
+                    domain="${1#*=}"; shift ;;
+                -z|--zone)
+                    if (( $# < 2 )) || [[ -z "$2" ]]; then
+                        printf 'error: %s requires a zone id.\n' "$1" >&2
+                        return 1
+                    fi
+                    zone="$2"; shift 2 ;;
+                --zone=*)
+                    zone="${1#*=}"; shift ;;
+                -u|--url)
+                    if (( $# < 2 )) || [[ -z "$2" ]]; then
+                        printf 'error: %s requires a URL.\n' "$1" >&2
+                        return 1
+                    fi
+                    urls+=("$2"); shift 2 ;;
+                --url=*)
+                    urls+=("${1#*=}"); shift ;;
+                --everything)
+                    everything=1; shift ;;
+                -n|--dry-run)
+                    dry_run=1; shift ;;
+                -h|--help)
+                    _lemma_usage_cache_purge; return 0 ;;
+                *)
+                    printf "error: unknown cache purge option '%s'.\n" "$1" >&2
+                    _lemma_usage_cache_purge >&2
+                    return 1 ;;
+            esac
+        done
+
+        [[ -z "$domain" ]] && domain="$LEMMA_WIKI_DOMAIN"
+        [[ -z "$zone" ]] && zone="${CLOUDFLARE_ZONE_ID:-${CF_ZONE_ID:-}}"
+
+        if [[ -z "$domain" ]]; then
+            printf 'error: missing domain (use --domain).\n' >&2
+            return 1
+        fi
+        if [[ ! "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+            printf "error: invalid domain '%s'.\n" "$domain" >&2
+            return 1
+        fi
+        if (( everything == 1 && ${#urls[@]} > 0 )); then
+            printf 'error: --everything cannot be combined with --url.\n' >&2
+            return 1
+        fi
+
+        local url
+        for url in "${urls[@]}"; do
+            if [[ ! "$url" =~ ^https?:// ]]; then
+                printf "error: invalid URL '%s' (expected http:// or https://).\n" "$url" >&2
+                return 1
+            fi
+        done
+
+        local mode="everything"
+        if (( ${#urls[@]} > 0 )); then
+            mode="urls"
+        fi
+
+        if (( dry_run == 1 )); then
+            local zone_desc="${zone:-auto-detect}"
+            if [[ "$mode" == "everything" ]]; then
+                printf 'dry-run: would purge the Cloudflare cache for %s (zone %s).\n' \
+                    "$domain" "$zone_desc"
+            else
+                printf 'dry-run: would purge %d URL(s) from the Cloudflare cache for %s (zone %s):\n' \
+                    "${#urls[@]}" "$domain" "$zone_desc"
+                printf '  %s\n' "${urls[@]}"
+            fi
+            return 0
+        fi
+
+        if [[ -z "${CLOUDFLARE_API_TOKEN:-${CF_API_TOKEN:-}}" ]] \
+            && { [[ -z "${CLOUDFLARE_API_KEY:-${CF_API_KEY:-}}" ]] \
+                || [[ -z "${CLOUDFLARE_EMAIL:-${CF_EMAIL:-}}" ]]; }; then
+            printf 'error: CLOUDFLARE_API_TOKEN not set (or set CLOUDFLARE_EMAIL and CLOUDFLARE_API_KEY).\n' >&2
+            return 1
+        fi
+        if ! command -v curl >/dev/null 2>&1; then
+            printf 'error: missing curl!\n' >&2
+            return 1
+        fi
+
+        _lemma_core purge-cache "$domain" "${zone:--}" "$mode" "${urls[@]}"
+    }
+
+    _lemma_infra() {
+        local group="${1:-}"
+        (( $# > 0 )) && shift
+
+        case "$group" in
+            cache)
+                local subcmd="${1:-}"
+                (( $# > 0 )) && shift
+                case "$subcmd" in
+                    purge) _lemma_infra_cache_purge "$@" ;;
+                    "") _lemma_usage_infra >&2; return 1 ;;
+                    help|-h|--help) _lemma_usage_cache_purge ;;
+                    *)
+                        printf "error: unknown infra cache command '%s'.\n" "$subcmd" >&2
+                        _lemma_usage_infra >&2
+                        return 1 ;;
+                esac
+                ;;
+            ""|help|-h|--help)
+                _lemma_usage_infra
+                [[ -n "$group" ]]
+                ;;
+            *)
+                printf "error: unknown infra command '%s'.\n" "$group" >&2
+                _lemma_usage_infra >&2
+                return 1 ;;
+        esac
+    }
+
+}

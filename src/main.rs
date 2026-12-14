@@ -1,5 +1,8 @@
+mod cache;
 mod check;
 mod fix;
+mod http;
+mod json;
 mod model;
 mod prompt;
 
@@ -130,8 +133,22 @@ fn main() {
             )
         }
         "free-models" => prompt::free_models(),
+        "purge-cache" => {
+            let domain = match arg(&args, 2, "<domain>") {
+                Some(v) => v,
+                None => std::process::exit(2),
+            };
+            let zone = args.get(3).map(|s| s.as_str()).unwrap_or("-");
+            let mode = args.get(4).map(|s| s.as_str()).unwrap_or("everything");
+            let urls = if args.len() > 5 {
+                args[5..].to_vec()
+            } else {
+                Vec::new()
+            };
+            cache::purge(&domain, Some(zone), mode, &urls)
+        }
         "" => {
-            eprintln!("Usage: core <check|fix-index|fix-syntax|fix-code|fix-diagram|prompt-code|prompt-links|prompt-diagram|free-models> ...");
+            eprintln!("Usage: core <check|fix-index|fix-syntax|fix-code|fix-diagram|prompt-code|prompt-links|prompt-diagram|free-models|purge-cache> ...");
             2
         }
         other => {
