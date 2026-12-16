@@ -2057,7 +2057,7 @@ fn se_then_split_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
         if line_body.starts_with("se ") && line_body.ends_with(", então:") {
             out.push((
                 idx,
-                "single-condition 'se ... então' should use separate 'se:' and 'então:' items with bullet subitems"
+                "single-condition 'se ... então' should use separate 'se:' and 'então:' items with enumerated subitems"
                     .to_string(),
             ));
             continue;
@@ -2113,17 +2113,12 @@ fn se_then_split_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
             .next()
             .map(|c| c.is_ascii_digit())
             .unwrap_or(false);
-        if child_count == 1 && child_is_ordered {
-            out.push((
-                idx,
-                "single-condition 'se:' requires an unordered (bullet) condition subitem"
-                    .to_string(),
-            ));
-        }
-        if child_count == 1 && !child_is_ordered {
-            let child_text = child_marker
-                .trim_start_matches(['-', '*'])
-                .trim_start();
+        let child_text = if child_is_ordered {
+            item_body(child_marker)
+        } else {
+            child_marker.trim_start_matches(['-', '*']).trim_start()
+        };
+        if child_count == 1 {
             if has_binary_sentence_connector(child_text)
                 || has_conjunction_before_formula(child_text)
             {
@@ -2163,7 +2158,6 @@ fn se_then_split_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
             .as_deref()
             .map(|b| b.starts_with("então "))
             .unwrap_or(false);
-        let sibling_then_block = sibling_then_body.as_deref() == Some("então:");
 
         if child_count == 1
             && (has_inline_then
@@ -2172,7 +2166,7 @@ fn se_then_split_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
         {
             out.push((
                 idx,
-                "single-condition 'se:' item should use separate 'se:' and 'então:' items with bullet subitems"
+                "single-condition 'se:' item should use separate 'se:' and 'então:' items with enumerated subitems"
                     .to_string(),
             ));
         } else if child_count > 1 && sibling_then {
@@ -2182,27 +2176,7 @@ fn se_then_split_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
                     .to_string(),
             ));
         }
-        if child_count == 1 && sibling_then_block {
-            let mut u = t + 1;
-            while u < block.len() && block[u].text.trim().is_empty() {
-                u += 1;
-            }
-            if u < block.len() && item_indent(block[u].text) == Some(parent_indent + 4) {
-                let rest = marker_line(block[u].text).rest.trim_start();
-                let ordered = rest
-                    .chars()
-                    .next()
-                    .map(|c| c.is_ascii_digit())
-                    .unwrap_or(false);
-                if ordered {
-                    out.push((
-                        t,
-                        "single-condition 'então:' requires an unordered (bullet) consequence subitem"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
+
     }
     out
 }
@@ -2313,6 +2287,297 @@ fn uniqueness_phrase_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
                         .to_string(),
                 ));
                 break;
+            }
+        }
+    }
+    out
+}
+
+fn conditional_list_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count == 0 {
+            continue;
+        }
+        let body = item_body(m.rest).trim();
+        if body != "se:" && body != "então:" {
+            continue;
+        }
+        let parent_indent = item_indent(line.text).unwrap_or(0);
+        let mut j = idx + 1;
+        while j < block.len() && block[j].text.trim().is_empty() {
+            j += 1;
+        }
+        if j >= block.len() {
+            continue;
+        }
+        let child_indent = item_indent(block[j].text).unwrap_or(0);
+        if child_indent <= parent_indent {
+            continue;
+        }
+        let mut k = j;
+        while k < block.len() {
+            if block[k].text.trim().is_empty() {
+                k += 1;
+                continue;
+            }
+            let mk = marker_line(block[k].text);
+            if mk.prefix_count == 0 {
+                break;
+            }
+            let ind = item_indent(block[k].text).unwrap_or(0);
+            if ind <= parent_indent {
+                break;
+            }
+            if ind == child_indent {
+                let rest = mk.rest.trim_start();
+                if rest.starts_with("- ") || rest.starts_with("* ") {
+                    out.push((
+                        k,
+                        format!(
+                            "items after '{}' must use an enumerated list ('1.', '2.', ...), not an unordered bullet",
+                            body
+                        ),
+                    ));
+                }
+            }
+            k += 1;
+        }
+    }
+    out
+}
+
+fn entity_gender_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let singular: &[(&str, &str)] = &[
+        ("o", "a"), ("um", "uma"), ("todo", "toda"), ("do", "da"),
+        ("no", "na"), ("ao", "à"), ("pelo", "pela"), ("algum", "alguma"),
+        ("nenhum", "nenhuma"), ("outro", "outra"), ("este", "esta"),
+        ("esse", "essa"), ("aquele", "aquela"), ("deste", "desta"),
+        ("desse", "dessa"), ("daquele", "daquela"), ("neste", "nesta"),
+        ("nesse", "nessa"), ("naquele", "naquela"),
+    ];
+    let plural: &[(&str, &str)] = &[
+        ("os", "as"), ("uns", "umas"), ("todos", "todas"), ("dos", "das"),
+        ("nos", "nas"), ("aos", "às"), ("pelos", "pelas"), ("alguns", "algumas"),
+        ("nenhuns", "nenhumas"), ("outros", "outras"), ("estes", "estas"),
+        ("esses", "essas"), ("aqueles", "aquelas"), ("destes", "destas"),
+        ("desses", "dessas"), ("daqueles", "daquelas"), ("nestes", "nestas"),
+        ("nesses", "nessas"), ("naqueles", "naquelas"),
+    ];
+    for (idx, line) in block.iter().enumerate() {
+        let visible = visible_text_for_expression_check(line.text).to_lowercase();
+        let mut search = 0usize;
+        while let Some(rel) = visible[search..].find("entidade") {
+            let pos = search + rel;
+            search = pos + "entidade".len();
+            let before_ok = pos == 0
+                || !visible[..pos]
+                    .chars()
+                    .last()
+                    .map(|c| c.is_alphabetic() || c == '_')
+                    .unwrap_or(false);
+            if !before_ok {
+                continue;
+            }
+            let plural_word = visible[search..].starts_with('s');
+            let mut prefix = visible[..pos].trim_end();
+            while let Some(c) = prefix.chars().last() {
+                if !c.is_alphabetic() && !c.is_whitespace() && c != '_' {
+                    prefix = prefix[..prefix.len() - c.len_utf8()].trim_end();
+                } else {
+                    break;
+                }
+            }
+            let word: String = prefix
+                .chars()
+                .rev()
+                .take_while(|c| c.is_alphabetic())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if word.is_empty() {
+                continue;
+            }
+            let table = if plural_word { plural } else { singular };
+            if let Some((_, fem)) = table.iter().find(|(masc, _)| *masc == word) {
+                let noun = if plural_word { "entidades" } else { "entidade" };
+                out.push((
+                    idx,
+                    format!(
+                        "gender agreement: 'entidade' is feminine; use '{fem} {noun}' instead of '{word} {noun}'"
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn expression_citation_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            in_code = true;
+            continue;
+        }
+        if in_code {
+            if m.prefix_count > 0 && is_braced_end(m.rest) {
+                in_code = false;
+            }
+            continue;
+        }
+        let lower = line.text.to_lowercase();
+        let mut search = 0usize;
+        while let Some(rel) = lower[search..].find("](#expressao-") {
+            let close = search + rel;
+            let open = match lower[..close].rfind('[') {
+                Some(p) => p,
+                None => {
+                    search = close + 1;
+                    continue;
+                }
+            };
+            let label = line.text[open + 1..close].trim().to_lowercase();
+            let visible_prefix = visible_text_for_expression_check(&line.text[..open]);
+            let vp = visible_prefix.trim_end().to_lowercase();
+            if label == "expressão" && vp.ends_with(" a") {
+                let before_a = vp[..vp.len() - 2].trim_end();
+                let prev: String = before_a
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_alphabetic() || *c == '-' || *c == '_')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let double_prep = matches!(
+                    prev.as_str(),
+                    "para"
+                        | "sobre"
+                        | "em"
+                        | "de"
+                        | "com"
+                        | "sem"
+                        | "entre"
+                        | "até"
+                        | "contra"
+                        | "perante"
+                        | "por"
+                        | "a"
+                        | "o"
+                        | "as"
+                        | "os"
+                );
+                let verb_like = matches!(
+                    prev.as_str(),
+                    "vale"
+                        | "é"
+                        | "são"
+                        | "seja"
+                        | "sendo"
+                        | "era"
+                        | "foi"
+                        | "tem"
+                        | "têm"
+                        | "define"
+                        | "definindo"
+                        | "estabelecendo"
+                        | "obtém"
+                        | "obtendo"
+                        | "formando"
+                        | "escreve-se"
+                        | "obtém-se"
+                        | "tem-se"
+                        | "denota-se"
+                        | "define-se"
+                        | "usa-se"
+                        | "diz-se"
+                        | "chama-se"
+                        | "constituindo"
+                        | "representando"
+                        | "indicando"
+                        | "mostrando"
+                        | "usando"
+                        | "aplicando"
+                        | "tomando"
+                        | "escolhendo"
+                        | "fixando"
+                        | "determinando"
+                        | "produzindo"
+                        | "gerando"
+                        | "resultando"
+                        | "chamando"
+                        | "consistindo"
+                        | "equivalendo"
+                        | "correspondendo"
+                        | "e"
+                        | "ou"
+                        | "que"
+                        | "onde"
+                        | "quando"
+                        | "como"
+                        | "se"
+                        | "também"
+                );
+                if !prev.is_empty() && !double_prep && !verb_like {
+                    if matches!(prev.as_str(), "relativa" | "referente" | "respeito") {
+                        out.push((
+                            idx,
+                            format!(
+                                "preposition agreement: use 'à [expressão]' instead of 'a [expressão]' after '{}'",
+                                prev
+                            ),
+                        ));
+                    } else {
+                        out.push((
+                            idx,
+                            format!(
+                                "preposition agreement: use 'na [expressão]' instead of 'a [expressão]' after '{}'",
+                                prev
+                            ),
+                        ));
+                    }
+                }
+            }
+            let prefix = &lower[..open];
+            let local = prefix;
+            if let Some(pos) = local.rfind("isto é,") {
+                let tail = &local[pos + "isto é,".len()..];
+                if !tail.contains('.') && !tail.contains(';') {
+                    let visible_tail = visible_text_for_expression_check(tail);
+                    let trimmed = visible_tail.trim();
+                    if !(trimmed == "vale a" || trimmed.starts_with("vale a "))
+                        || label != "expressão"
+                    {
+                        out.push((
+                            idx,
+                            "expression citation after 'isto é,' must read 'isto é, vale a [expressão](#expressao-N)'"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            search = close + "](#expressao-".len();
+        }
+        let lower_line = line.text.to_lowercase();
+        for phrase in ["isto é, a expressão", "isto é, vale a expressão"] {
+            let mut psearch = 0usize;
+            while let Some(rel) = lower_line[psearch..].find(phrase) {
+                let pos = psearch + rel;
+                let after = &lower_line[pos + phrase.len()..];
+                psearch = pos + 1;
+                if !after.starts_with("](#expressao-") {
+                    out.push((
+                        idx,
+                        "expression citation after 'isto é,' must link 'expressão' to the corresponding expression and read 'isto é, vale a [expressão](#expressao-N)'"
+                            .to_string(),
+                    ));
+                }
             }
         }
     }
@@ -2501,9 +2766,12 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
 
     out.extend(definition_flow_issues(block));
     out.extend(se_then_split_issues(block));
+    out.extend(conditional_list_issues(block));
     out.extend(valendo_split_issues(block));
     out.extend(uniqueness_phrase_issues(block));
     out.extend(with_symbol_link_issues(block));
+    out.extend(entity_gender_issues(block));
+    out.extend(expression_citation_issues(block));
 
     out
 }

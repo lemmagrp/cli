@@ -99,6 +99,8 @@ Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
 `lemma site check idea` enforces the stricter vocabulary rule in `:: idea:`, `:: given:` and `:: with:`, including text after code blocks: only function words may appear without a link. It ignores links, code spans, emphasis, and Markdown links, and reports every remaining content word. It also checks link semantics: a definition may not link to itself (the glossary must be a DAG), and a link's label must name the target concept (exact concept names take precedence; plural/gender/verb inflections and shortened forms are accepted, and synonym terms count as aliases). It is a dedicated mode because the existing corpus still contains a backlog of definitions to migrate.
 
+In `skill` mode, conditional lists after `se:`/`então:` must use enumerated items (`1.`, `2.`, ...) even for a single item, occurrences of the feminine noun `entidade` must agree with feminine articles/determiners (`toda entidade`, `uma entidade`, `a entidade`), and expression citations introduced by `isto é,` must read `isto é, vale a [expressão](#expressao-N)` with the link on `expressão`. Expression links preceded by the bare article `a` after a noun/adjective are also flagged when the contraction `na [expressão]` (or `à [expressão]`) is required.
+
 ## Move Options
 
 `lemma site move` shifts the numeric prefix of `NN.name` wiki files:
