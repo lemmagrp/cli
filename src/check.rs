@@ -2293,6 +2293,83 @@ fn uniqueness_phrase_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     out
 }
 
+fn index_intro_concept(sub: &Path, raw: &str) -> String {
+    if let Some(span) = find_globals_blocks(raw).first() {
+        let ls = lines(raw);
+        let block = &ls[span.start_line..=span.end_line];
+        if let Some(title) = field_match(block, "title", false) {
+            let t = title.value.trim();
+            if !t.is_empty() && t != "home" {
+                return t.to_string();
+            }
+        }
+    }
+    let name = sub
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let slug = clean_num_prefix(&name);
+    slug.replace('-', " ")
+}
+
+fn index_intro_issue(raw: &str, sub: &Path) -> Option<(usize, String)> {
+    let ls = lines(raw);
+    let idx_line = ls.iter().position(|l| {
+        let t = l.text.trim_start();
+        t.starts_with('#')
+            && strip_accents(t.trim_start_matches('#').trim()).to_lowercase() == "indice"
+    })?;
+    let globals = find_globals_blocks(raw);
+    let in_globals = |i: usize| -> bool {
+        globals
+            .iter()
+            .any(|sp| i >= sp.start_line && i <= sp.end_line)
+    };
+    let mut prose = Vec::new();
+    let mut first_line = idx_line + 1;
+    for i in 0..idx_line {
+        if in_globals(i) {
+            continue;
+        }
+        let t = ls[i].text.trim();
+        if t.is_empty() || t.starts_with("#!") {
+            continue;
+        }
+        if first_line == idx_line + 1 {
+            first_line = i + 1;
+        }
+        prose.push(t);
+    }
+    let concept = index_intro_concept(sub, raw);
+    let expected_plain = format!(
+        "Aqui apresentamos definições ligadas ao conceito de {}",
+        concept
+    );
+    let norm = |s: &str| -> String {
+        let lower = strip_accents(s).to_lowercase();
+        let cleaned: String = lower
+            .chars()
+            .filter(|c| *c != '_' && *c != '*' && *c != '`')
+            .collect();
+        cleaned
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_end_matches('.')
+            .to_string()
+    };
+    if norm(&prose.join(" ")) != norm(&expected_plain) {
+        return Some((
+            first_line,
+            format!(
+                "text before '# índice' must be 'Aqui apresentamos definições ligadas ao conceito de {}'",
+                concept
+            ),
+        ));
+    }
+    None
+}
+
 fn conditional_list_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (idx, line) in block.iter().enumerate() {
@@ -3228,7 +3305,24 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
             let in_defs = defs_root
                 .as_ref()
                 .map(|r| sub == *r || sub.starts_with(r))
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || content_root
+                    .as_ref()
+                    .and_then(|root| sub.strip_prefix(root).ok())
+                    .map(|rel| {
+                        let mut comps = rel.components();
+                        let Some(first) = comps.next() else {
+                            return false;
+                        };
+                        clean_num_prefix(&first.as_os_str().to_string_lossy()) == "defs"
+                            && comps.next().is_some()
+                    })
+                    .unwrap_or(false);
+            if in_defs {
+                if let Some((lno, msg)) = index_intro_issue(&idx_txt, &sub) {
+                    index_issues.push((disp.clone(), lno, msg));
+                }
+            }
             let exp_root = expected_index_root(
                 &sub,
                 content_root.as_deref(),
