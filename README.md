@@ -97,7 +97,7 @@ Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
 `lemma site check terms` also flags expression-only items under universal quantifiers in `idea:`; these should be stated in natural language with links to the terms involved. It builds an index of every defined term and requires each referenciable term appearing in `idea:` to be linked; function words, code spans, emphasis, and Markdown links are ignored.
 
-`lemma site check idea` enforces the stricter vocabulary rule: in `:: idea:`, only function words may appear without a link. The check ignores links, code spans, emphasis, and Markdown links, and reports every remaining content word. It is a dedicated mode because the existing corpus still contains a large backlog of definitions to migrate.
+`lemma site check idea` enforces the stricter vocabulary rule in `:: idea:`, `:: given:` and `:: with:`, including text after code blocks: only function words may appear without a link. It ignores links, code spans, emphasis, and Markdown links, and reports every remaining content word. It also checks link semantics: a definition may not link to itself (the glossary must be a DAG), and a link's label must name the target concept (exact concept names take precedence; plural/gender/verb inflections and shortened forms are accepted, and synonym terms count as aliases). It is a dedicated mode because the existing corpus still contains a backlog of definitions to migrate.
 
 ## Move Options
 

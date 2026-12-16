@@ -523,9 +523,28 @@ struct TermIndexEntry {
 
 struct TermIndex {
     entries: Vec<TermIndexEntry>,
+    alias_targets: HashMap<String, String>,
 }
 
 impl TermIndex {
+    fn entry_for_reference(&self, reference: &str) -> Option<&TermIndexEntry> {
+        self.entries.iter().find(|e| e.reference == reference)
+    }
+
+    fn resolves_to(&self, reference: &str, target: &str) -> bool {
+        let mut current = reference;
+        for _ in 0..8 {
+            if current == target {
+                return true;
+            }
+            match self.alias_targets.get(current) {
+                Some(next) if next != current => current = next.as_str(),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn nearest_reference(&self, term: &str, current_ctx: &str) -> Option<&str> {
         let mut best: Option<(&TermIndexEntry, usize)> = None;
         for entry in &self.entries {
@@ -554,6 +573,7 @@ fn common_context_prefix(a: &str, b: &str) -> usize {
 
 fn build_term_index(wikis: &[PathBuf]) -> TermIndex {
     let mut entries = Vec::new();
+    let mut alias_targets = HashMap::new();
     for wf in wikis {
         let raw = read_text(wf);
         let ls = lines(&raw);
@@ -570,14 +590,32 @@ fn build_term_index(wikis: &[PathBuf]) -> TermIndex {
                 continue;
             }
             let context = norm_ctx(&ctx.value);
+            let reference = format!("{}.{}", context, norm_slug(&term.value));
+            if let Some(idea) = field_match(block, "idea", false) {
+                let lower = idea.value.trim().to_lowercase();
+                if lower.starts_with("o mesmo que") {
+                    if let Some(start) = idea.value.find("{{def:") {
+                        let rest = &idea.value[start + 6..];
+                        if let Some(end) = rest.find("}}") {
+                            let inner = &rest[..end];
+                            if let Some((target, _)) = inner.split_once(':') {
+                                let target = target.trim().to_string();
+                                if !target.is_empty() {
+                                    alias_targets.insert(reference.clone(), target);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             entries.push(TermIndexEntry {
                 term: term_lower,
-                reference: format!("{}.{}", context, norm_slug(&term.value)),
+                reference,
                 context,
             });
         }
     }
-    TermIndex { entries }
+    TermIndex { entries, alias_targets }
 }
 
 fn visible_segments(s: &str) -> Vec<String> {
@@ -692,22 +730,12 @@ fn idea_word_allowed(word: &str) -> bool {
     false
 }
 
-fn idea_vocabulary_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+fn checked_field_spans(block: &[Line<'_>]) -> Vec<(String, usize, usize)> {
+    const CHECKED: &[&str] = &["idea", "given", "with"];
     let mut out = Vec::new();
-    let Some(idea) = field_match(block, "idea", false) else {
-        return out;
-    };
-    let mut idea_end = block.len();
-    for (idx, line) in block.iter().enumerate().skip(idea.line_idx + 1) {
-        let m = marker_line(line.text);
-        if m.prefix_count == 1 && is_field_line(m.rest) {
-            idea_end = idx;
-            break;
-        }
-    }
-
+    let mut current: Option<(String, usize)> = None;
     let mut in_code = false;
-    for (idx, line) in block.iter().enumerate().take(idea_end).skip(idea.line_idx) {
+    for (idx, line) in block.iter().enumerate() {
         let m = marker_line(line.text);
         if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
             in_code = true;
@@ -719,35 +747,353 @@ fn idea_vocabulary_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
             }
             continue;
         }
-        let text = if idx == idea.line_idx {
-            m.rest.strip_prefix("idea:").unwrap_or(m.rest)
-        } else if m.prefix_count > 0 {
-            m.rest
-        } else {
-            line.text.trim_start()
-        };
-        let mut seen: HashSet<String> = HashSet::new();
-        for segment in visible_segments(text) {
-            let mut word = String::new();
-            for c in segment.chars().chain(std::iter::once(' ')) {
-                if c.is_alphabetic() || c == '-' {
-                    word.push(c);
-                } else if !word.is_empty() {
-                    let w = word.to_lowercase();
-                    if w.chars().count() <= 1 || w.chars().all(|c| c == '-') {
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            if let Some((name, start)) = current.take() {
+                out.push((name, start, idx));
+            }
+            if let Some(name) = field_name(m.rest) {
+                if CHECKED.contains(&name) {
+                    current = Some((name.to_string(), idx));
+                }
+            }
+        }
+    }
+    if let Some((name, start)) = current {
+        out.push((name, start, block.len()));
+    }
+    out
+}
+
+fn checked_field_text<'a>(line: &'a Line<'a>, field: &str, first: bool) -> &'a str {
+    let m = marker_line(line.text);
+    if first {
+        let prefix = format!("{}:", field);
+        m.rest.strip_prefix(prefix.as_str()).unwrap_or(m.rest)
+    } else if m.prefix_count > 0 {
+        m.rest
+    } else {
+        line.text.trim_start()
+    }
+}
+
+fn idea_vocabulary_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (field, start, end) in checked_field_spans(block) {
+        let mut in_code = false;
+        for (idx, line) in block.iter().enumerate().take(end).skip(start) {
+            let m = marker_line(line.text);
+            if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+                in_code = true;
+                continue;
+            }
+            if in_code {
+                if m.prefix_count > 0 && is_braced_end(m.rest) {
+                    in_code = false;
+                }
+                continue;
+            }
+            let text = checked_field_text(line, &field, idx == start);
+            let mut seen: HashSet<String> = HashSet::new();
+            for segment in visible_segments(text) {
+                let mut word = String::new();
+                for c in segment.chars().chain(std::iter::once(' ')) {
+                    if c.is_alphabetic() || c == '-' {
+                        word.push(c);
+                    } else if !word.is_empty() {
+                        let w = word.to_lowercase();
+                        if w.chars().count() <= 1 || w.chars().all(|c| c == '-') {
+                            word.clear();
+                            continue;
+                        }
+                        if !idea_word_allowed(&w) && seen.insert(w.clone()) {
+                            out.push((
+                                idx,
+                                format!(
+                                    "word '{}' in {} is not linked; link it to a definition or remove it",
+                                    w, field
+                                ),
+                            ));
+                        }
                         word.clear();
-                        continue;
                     }
-                    if !idea_word_allowed(&w) && seen.insert(w.clone()) {
-                        out.push((
-                            idx,
-                            format!(
-                                "word '{}' in idea is not linked; link it to a definition or remove it",
-                                w
-                            ),
-                        ));
-                    }
-                    word.clear();
+                }
+            }
+        }
+    }
+    out
+}
+
+fn link_word_similar(a: &str, b: &str) -> bool {
+    let a = strip_accents(a).to_lowercase();
+    let b = strip_accents(b).to_lowercase();
+    if a == b {
+        return true;
+    }
+    let light_stem = |w: &str| -> String {
+        const SUFFIXES: &[&str] = &[
+            "mente", "oes", "aes", "ais", "eis", "ois", "ns", "es", "as", "os",
+            "em", "am", "ar", "er", "ir",
+        ];
+        for suf in SUFFIXES {
+            let allowed = if matches!(*suf, "em" | "am" | "ar" | "er" | "ir") {
+                w.len() <= 5 && w.len() >= suf.len() + 2
+            } else {
+                w.len() > suf.len() + 2
+            };
+            if allowed && w.ends_with(suf) {
+                return w[..w.len() - suf.len()].to_string();
+            }
+        }
+        w.to_string()
+    };
+    let deriv_stem = |w: &str| -> Option<(String, &'static str)> {
+        const SUFFIXES: &[&str] = &[
+            "bilidades", "bilidade", "ibilidades", "ibilidade", "idades", "idade",
+            "dades", "dade", "coes", "cao", "mentos", "mento", "ancias", "ancia",
+            "encias", "encia", "agens", "agem", "turas", "tura", "soes", "sao",
+            "adores", "adoras", "ador", "adora", "ores", "oras", "or", "ora",
+            "ivos", "ivo", "ivas", "iva", "iveis", "ivel", "aveis", "avel",
+            "antes", "ante", "entes", "ente",
+        ];
+        for suf in SUFFIXES {
+            if w.len() > suf.len() + 2 && w.ends_with(suf) {
+                return Some((w[..w.len() - suf.len()].to_string(), *suf));
+            }
+        }
+        None
+    };
+    let common_prefix = |x: &str, y: &str| -> usize {
+        x.chars().zip(y.chars()).take_while(|(c1, c2)| c1 == c2).count()
+    };
+    let plural_norm = |w: &str| -> String {
+        if w.ends_with("oes") {
+            format!("{}ao", &w[..w.len() - 3])
+        } else if w.ends_with("aes") {
+            format!("{}ao", &w[..w.len() - 3])
+        } else if w.ends_with("ais") {
+            format!("{}al", &w[..w.len() - 3])
+        } else if w.ends_with("eis") && w.len() > 4 {
+            format!("{}el", &w[..w.len() - 3])
+        } else if w.ends_with("ns") {
+            format!("{}m", &w[..w.len() - 2])
+        } else if w.ends_with('s') && w.len() > 2 {
+            w[..w.len() - 1].to_string()
+        } else {
+            w.to_string()
+        }
+    };
+    let pa = plural_norm(&a);
+    let pb = plural_norm(&b);
+    if pa == pb {
+        return true;
+    }
+    if let Some((base, _)) = deriv_stem(&a) {
+        if plural_norm(&base) == pb {
+            return true;
+        }
+    }
+    if let Some((base, _)) = deriv_stem(&b) {
+        if plural_norm(&base) == pa {
+            return true;
+        }
+    }
+    if a.len() == b.len() && a.len() > 1 {
+        let (ca, cb) = (a.chars().last().unwrap(), b.chars().last().unwrap());
+        if (&a[..a.len() - ca.len_utf8()] == &b[..b.len() - cb.len_utf8()])
+            && matches!((ca, cb), ('a', 'o') | ('o', 'a'))
+        {
+            return true;
+        }
+    }
+    let la = light_stem(&a);
+    let lb = light_stem(&b);
+    if la == lb && la.len() >= 3 {
+        return true;
+    }
+    let da = deriv_stem(&a);
+    let db = deriv_stem(&b);
+    let suffix_group = |suf: &str| -> String {
+        match suf {
+            "bilidades" | "bilidade" | "ibilidades" | "ibilidade" | "aveis" | "avel"
+            | "iveis" | "ivel" => "ability".to_string(),
+            "idades" | "idade" | "dades" | "dade" => "ness".to_string(),
+            "coes" | "cao" => "action".to_string(),
+            "mentos" | "mento" => "ment".to_string(),
+            other => other.to_string(),
+        }
+    };
+    match (&da, &db) {
+        (Some((ba, sa)), Some((bb, sb))) => {
+            if sa != sb && suffix_group(sa) != suffix_group(sb) {
+                return false;
+            }
+            let xa = light_stem(ba);
+            let xb = light_stem(bb);
+            if xa == xb && xa.len() >= 3 {
+                return true;
+            }
+            let cp = common_prefix(&xa, &xb);
+            let min_len = xa.len().min(xb.len());
+            if (min_len >= 6 && cp >= 4 || cp >= 5) && cp * 10 >= min_len * 8 {
+                return true;
+            }
+        }
+        (Some((base, _)), None) | (None, Some((base, _))) => {
+            let derived_base = base;
+            let other = if da.is_some() { &lb } else { &la };
+            let xa = light_stem(derived_base);
+            let mut xb = light_stem(other);
+            if xa == xb && xa.len() >= 3 {
+                return true;
+            }
+            if xb.len() >= 4 && xb.ends_with('e') {
+                xb.pop();
+                if xa == xb && xa.len() >= 3 {
+                    return true;
+                }
+            }
+            let cp = common_prefix(&xa, &xb);
+            let min_len = xa.len().min(xb.len());
+            if min_len >= 6 && cp >= 4 && cp * 10 >= min_len * 8 {
+                return true;
+            }
+        }
+        (None, None) => {}
+    }
+    let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    if short.len() >= 4 && long.starts_with(short.as_str()) {
+        let extra = &long[short.len()..];
+        return matches!(extra, "s" | "es" | "as" | "os" | "a" | "o" | "e" | "ns" | "oes" | "aes" | "ais" | "eis");
+    }
+    false
+}
+
+fn link_tokens(s: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "a", "o", "as", "os", "um", "uma", "uns", "umas", "de", "da", "do",
+        "das", "dos", "em", "no", "na", "nos", "nas", "ao", "aos", "por",
+        "pelo", "pela", "pelos", "pelas", "para", "sobre", "com", "sem", "e",
+        "ou", "que", "se", "enquanto",
+    ];
+    let normalized = strip_accents(s).to_lowercase();
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for c in normalized.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else if !word.is_empty() {
+            if !STOP.contains(&word.as_str()) {
+                out.push(std::mem::take(&mut word));
+            } else {
+                word.clear();
+            }
+        }
+    }
+    out
+}
+
+fn concept_name_similar(label: &str, term: &str) -> bool {
+    let ln = strip_accents(label.trim()).to_lowercase();
+    let tn = strip_accents(term.trim()).to_lowercase();
+    if ln == tn {
+        return true;
+    }
+    let lt = link_tokens(label);
+    let tt = link_tokens(term);
+    if lt.is_empty() || tt.is_empty() {
+        return link_word_similar(label, term);
+    }
+    if lt.iter().all(|lw| tt.iter().any(|tw| link_word_similar(lw, tw))) {
+        return true;
+    }
+    if tt.len() == 1 && lt.iter().any(|lw| link_word_similar(lw, &tt[0])) {
+        return true;
+    }
+    false
+}
+
+fn idea_link_semantic_issues(block: &[Line<'_>], index: &TermIndex) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let own_ref = def_key(block).map(|(ctx, slug)| format!("{}.{}", ctx, slug));
+    let mut in_code = false;
+    for (idx, line) in block.iter().enumerate() {
+        let m = marker_line(line.text);
+        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+            in_code = true;
+            continue;
+        }
+        if in_code {
+            if m.prefix_count > 0 && is_braced_end(m.rest) {
+                in_code = false;
+            }
+            continue;
+        }
+        let text = line.text;
+        let mut search = 0usize;
+        while let Some(rel) = text[search..].find("{{def:") {
+            let start = search + rel;
+            let rest = &text[start + 6..];
+            let Some(end_rel) = rest.find("}}") else {
+                break;
+            };
+            let inner = &rest[..end_rel];
+            search = start + 6 + end_rel + 2;
+            let Some((reference, label)) = inner.split_once(':') else {
+                continue;
+            };
+            let reference = reference.trim();
+            let label = label.trim();
+            if let Some(own) = own_ref.as_deref() {
+                if reference == own {
+                    out.push((
+                        idx,
+                        format!(
+                            "self-reference: link '{}' points to the concept being defined ({})",
+                            label, reference
+                        ),
+                    ));
+                }
+            }
+            if let Some(entry) = index.entry_for_reference(reference) {
+                let norm_label = label
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+                let norm_term = entry
+                    .term
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let exact_same_ctx: Vec<&TermIndexEntry> = index
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.context == entry.context
+                            && e.term.split_whitespace().collect::<Vec<_>>().join(" ")
+                                == norm_label
+                    })
+                    .collect();
+                let mismatch = if !exact_same_ctx.is_empty() {
+                    norm_label != norm_term
+                        && !exact_same_ctx
+                            .iter()
+                            .any(|e| index.resolves_to(&e.reference, reference))
+                } else {
+                    let exact_alias_matches = index.entries.iter().any(|e| {
+                        e.term.split_whitespace().collect::<Vec<_>>().join(" ") == norm_label
+                            && index.resolves_to(&e.reference, reference)
+                    });
+                    !exact_alias_matches && !concept_name_similar(label, &entry.term)
+                };
+                if mismatch {
+                    out.push((
+                        idx,
+                        format!(
+                            "link label '{}' points to concept '{}' ({})",
+                            label, entry.term, reference
+                        ),
+                    ));
                 }
             }
         }
@@ -757,9 +1103,6 @@ fn idea_vocabulary_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
 
 fn idea_reference_issues(block: &[Line<'_>], index: &TermIndex) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let Some(idea) = field_match(block, "idea", false) else {
-        return out;
-    };
     let current_ctx = field_match(block, "__context__", false)
         .map(|f| norm_ctx(&f.value))
         .unwrap_or_default();
@@ -767,60 +1110,47 @@ fn idea_reference_issues(block: &[Line<'_>], index: &TermIndex) -> Vec<(usize, S
         .map(|f| f.value.trim().to_lowercase())
         .unwrap_or_default();
 
-    let mut idea_end = block.len();
-    for (idx, line) in block.iter().enumerate().skip(idea.line_idx + 1) {
-        let m = marker_line(line.text);
-        if m.prefix_count == 1 && is_field_line(m.rest) {
-            idea_end = idx;
-            break;
-        }
-    }
-
-    let mut in_code = false;
-    for (idx, line) in block.iter().enumerate().take(idea_end).skip(idea.line_idx) {
-        let m = marker_line(line.text);
-        if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
-            in_code = true;
-            continue;
-        }
-        if in_code {
-            if m.prefix_count > 0 && is_braced_end(m.rest) {
-                in_code = false;
+    for (field, start, end) in checked_field_spans(block) {
+        let mut in_code = false;
+        for (idx, line) in block.iter().enumerate().take(end).skip(start) {
+            let m = marker_line(line.text);
+            if m.prefix_count > 0 && is_braced_block(m.rest, "code") {
+                in_code = true;
+                continue;
             }
-            continue;
-        }
-        let text = if idx == idea.line_idx {
-            m.rest.strip_prefix("idea:").unwrap_or(m.rest)
-        } else if m.prefix_count > 0 {
-            m.rest
-        } else {
-            line.text.trim_start()
-        };
-
-        let mut seen: HashSet<String> = HashSet::new();
-        for segment in visible_segments(text) {
-            let lower = segment.to_lowercase();
-            for entry in &index.entries {
-                if entry.term == own_term || seen.contains(&entry.term) {
-                    continue;
+            if in_code {
+                if m.prefix_count > 0 && is_braced_end(m.rest) {
+                    in_code = false;
                 }
-                let mut search = 0usize;
-                while let Some(rel) = lower[search..].find(&entry.term) {
-                    let pos = search + rel;
-                    search = pos + entry.term.len();
-                    if is_word_boundary(&lower, pos, entry.term.len()) {
-                        let reference = index
-                            .nearest_reference(&entry.term, &current_ctx)
-                            .unwrap_or(&entry.reference);
-                        seen.insert(entry.term.clone());
-                        out.push((
-                            idx,
-                            format!(
-                                "unlinked referenciable term '{}' in idea; link it to {{{{def:{}}}}}",
-                                entry.term, reference
-                            ),
-                        ));
-                        break;
+                continue;
+            }
+            let text = checked_field_text(line, &field, idx == start);
+
+            let mut seen: HashSet<String> = HashSet::new();
+            for segment in visible_segments(text) {
+                let lower = segment.to_lowercase();
+                for entry in &index.entries {
+                    if entry.term == own_term || seen.contains(&entry.term) {
+                        continue;
+                    }
+                    let mut search = 0usize;
+                    while let Some(rel) = lower[search..].find(&entry.term) {
+                        let pos = search + rel;
+                        search = pos + entry.term.len();
+                        if is_word_boundary(&lower, pos, entry.term.len()) {
+                            let reference = index
+                                .nearest_reference(&entry.term, &current_ctx)
+                                .unwrap_or(&entry.reference);
+                            seen.insert(entry.term.clone());
+                            out.push((
+                                idx,
+                                format!(
+                                    "unlinked referenciable term '{}' in {}; link it to {{{{def:{}}}}}",
+                                    entry.term, field, reference
+                                ),
+                            ));
+                            break;
+                        }
                     }
                 }
             }
@@ -831,6 +1161,20 @@ fn idea_reference_issues(block: &[Line<'_>], index: &TermIndex) -> Vec<(usize, S
 
 fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     let mut out = expression_only_idea_issues(block);
+    let own_term = field_match(block, "term", false)
+        .map(|f| f.value.trim().to_lowercase())
+        .unwrap_or_default();
+    let occurs_in_own = |term: &str| -> bool {
+        let t = term.to_lowercase();
+        t == own_term
+            || own_term
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|w| w == t)
+            || {
+                let cp = t.chars().zip(own_term.chars()).take_while(|(a, b)| a == b).count();
+                cp >= 5
+            }
+    };
     let mut active = "";
     for (idx, line) in block.iter().enumerate() {
         let m = marker_line(line.text);
@@ -849,6 +1193,9 @@ fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
         let s = line.text;
         let masked = mask_markup(s);
         for term in LINKED_TERMS {
+            if occurs_in_own(term) {
+                continue;
+            }
             let mut search = 0usize;
             while let Some(rel) = s[search..].find(term) {
                 let pos = search + rel;
@@ -894,6 +1241,9 @@ fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
         }
 
         for term in ALWAYS_LINKED_REFS {
+            if occurs_in_own(term) {
+                continue;
+            }
             let mut search = 0usize;
             while let Some(rel) = s[search..].find(term) {
                 let pos = search + rel;
@@ -929,6 +1279,9 @@ fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
         }
 
         for term in ["satisfazem", "satisfaz", "valem", "vale"] {
+            if occurs_in_own(term) {
+                continue;
+            }
             let mut search = 0usize;
             while let Some(rel) = masked[search..].find(term) {
                 let pos = search + rel;
@@ -956,6 +1309,9 @@ fn term_link_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
         }
 
         for term in ["satisfazem", "satisfaz", "valem", "vale"] {
+            if occurs_in_own(term) {
+                continue;
+            }
             let mut search = 0usize;
             while let Some(rel) = masked[search..].find(term) {
                 let pos = search + rel;
@@ -2434,6 +2790,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
     let mut skill_issues: Vec<(String, usize, String)> = Vec::new();
     let mut term_issues: Vec<(String, usize, String)> = Vec::new();
     let mut idea_vocab_issues: Vec<(String, usize, String)> = Vec::new();
+    let mut idea_link_issues: Vec<(String, usize, String)> = Vec::new();
 
     println!("Check mode: {} | Target: {}", mode, target.display());
 
@@ -2872,11 +3229,22 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
                         msg,
                     ));
                 }
+                for (idx, msg) in idea_link_semantic_issues(block, &term_index) {
+                    idea_link_issues.push((
+                        rel.clone(),
+                        span.start_line + idx + 1,
+                        msg,
+                    ));
+                }
             }
         }
         println!("Idea vocabulary issues: {}", idea_vocab_issues.len());
         for (rel, lno, msg) in &idea_vocab_issues {
             println!("  [idea] {}:{} -> {}", rel, lno, msg);
+        }
+        println!("Idea link issues: {}", idea_link_issues.len());
+        for (rel, lno, msg) in &idea_link_issues {
+            println!("  [idea-link] {}:{} -> {}", rel, lno, msg);
         }
     }
 
@@ -3119,6 +3487,7 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
         || !skill_issues.is_empty()
         || !term_issues.is_empty()
         || !idea_vocab_issues.is_empty()
+        || !idea_link_issues.is_empty()
         || !long_inline_exprs.is_empty()
         || !diagram_issues.is_empty()
         || !diagram_candidates.is_empty();
