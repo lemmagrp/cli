@@ -2312,6 +2312,38 @@ fn index_intro_concept(sub: &Path, raw: &str) -> String {
     slug.replace('-', " ")
 }
 
+fn index_intro_preposition(concept: &str) -> &'static str {
+    let c = strip_accents(&concept.to_lowercase());
+    let c = c.trim();
+    let singular_s = [
+        "cosmos", "topos", "caos", "onus", "virus", "corpus", "status", "habitus",
+        "plus", "minus", "pais",
+    ];
+    if c.ends_with('s') && !singular_s.contains(&c) {
+        return "de";
+    }
+    let masc_a = [
+        "sistema", "tema", "problema", "esquema", "teorema", "lema", "axioma",
+        "diagrama", "programa", "mapa", "dia", "planeta", "clima", "poema",
+        "paradigma", "dilema", "sintoma", "trauma", "sofisma", "estigma",
+        "emblema", "panorama", "cometa",
+    ];
+    if masc_a.contains(&c) {
+        return "do";
+    }
+    if c.ends_with('a')
+        || c.ends_with("gem")
+        || c.ends_with("dade")
+        || c.ends_with("tude")
+        || c.ends_with("ice")
+        || c.ends_with("ise")
+        || c.ends_with("ao")
+    {
+        return "da";
+    }
+    "do"
+}
+
 fn index_intro_issue(raw: &str, sub: &Path) -> Option<(usize, String)> {
     let ls = lines(raw);
     let idx_line = ls.iter().position(|l| {
@@ -2341,9 +2373,10 @@ fn index_intro_issue(raw: &str, sub: &Path) -> Option<(usize, String)> {
         prose.push(t);
     }
     let concept = index_intro_concept(sub, raw);
+    let prep = index_intro_preposition(&concept);
     let expected_plain = format!(
-        "Aqui apresentamos definições ligadas ao conceito de {}",
-        concept
+        "Aqui apresentamos definições ligadas ao conceito {} {}",
+        prep, concept
     );
     let norm = |s: &str| -> String {
         let lower = strip_accents(s).to_lowercase();
@@ -2362,8 +2395,8 @@ fn index_intro_issue(raw: &str, sub: &Path) -> Option<(usize, String)> {
         return Some((
             first_line,
             format!(
-                "text before '# índice' must be 'Aqui apresentamos definições ligadas ao conceito de {}'",
-                concept
+                "text before '# índice' must be 'Aqui apresentamos definições ligadas ao conceito {} {}'",
+                prep, concept
             ),
         ));
     }

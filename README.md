@@ -93,7 +93,7 @@ lemma <command> [options]
 Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `idea`, `all`.
 Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
-`lemma site check index` verifies every glossary `index.wiki`: its globals, root directives, and the exact intro text before `# índice`, which must read `Aqui apresentamos definições ligadas ao conceito de <conceito>`, where `<conceito>` is the page name.
+`lemma site check index` verifies every glossary `index.wiki`: its globals, root directives, and the exact intro text before `# índice`, which must read `Aqui apresentamos definições ligadas ao conceito de/do/da <conceito>`, with the appropriate contraction and where `<conceito>` is the page name.
 
 `lemma site check diagram` verifies diagram structure and also reports expressions in `idea:`/`details:` that look diagrammable but whose definition has no diagram.
 
