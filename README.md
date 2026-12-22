@@ -2,7 +2,7 @@
 
 # About
 
-**`lemma`** is a command-line tool for building, serving, checking, and deploying lemma wiki projects. It is built for the [Omni Shell Framework](https://github.com/omnishell/omni) and wraps a project-local `omni` + `wiki` installation.
+`lemma` is a command-line tool for building, serving, checking, and deploying lemma wiki projects. It is built for the [Omni Shell Framework](https://github.com/omnishell/omni) and wraps a project-local `omni` + `wiki` installation.
 
 The tool detects the project root from the current directory by looking for `.lemma`, `content/` + `src/`, or `.omni/tools/wiki`. Set `LEMMA_PROJECT` to point at a project explicitly.
 
@@ -83,14 +83,14 @@ lemma <command> [options]
 | `lemma site serve` | Serve the built site |
 | `lemma site serve -w` / `--watch` | Watch content and rebuild automatically |
 | `lemma site deploy [-j\|--jobs <n>]` | Upload `dist/` to object storage (incremental, deletes removed files) |
-| `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, or skill compliance |
+| `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, skill compliance, or DOIs |
 | `lemma site fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
 | `lemma site move <+N\|-N> [-f\|--from <n>] [-t\|--to <n>]` | Shift numbered wiki filenames up (`+N`) or down (`-N`) |
 | `lemma member new\|ls\|get\|set\|rm` | Manage wiki authors (`name` and `url`) |
 | `lemma infra cache purge [-d\|--domain <domain>] [-z\|--zone <id>] [-u\|--url <url>] [-n\|--dry-run]` | Purge the Cloudflare cache for the site domain |
 | `lemma help [command]` | Show help |
 
-Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `idea`, `all`.
+Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `idea`, `doi`, `all`.
 Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
 `lemma site check index` verifies every glossary `index.wiki`: its globals, root directives, and the exact intro text before `# índice`, which must read `Aqui você encontra definições ligadas ao conceito de/do/da <conceito>`, with the appropriate contraction and where `<conceito>` is the page name.

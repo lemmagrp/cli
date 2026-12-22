@@ -20,7 +20,7 @@ pub fn request(
 ) -> Result<Response, String> {
     let path = temp_path();
     let mut config = String::new();
-    config.push_str("silent\nshow-error\nlocation\ngloboff\n");
+    config.push_str("silent\nshow-error\nlocation\ngloboff\nconnect-timeout = 10\nmax-time = 30\n");
     config.push_str(&format!("request = {}\n", quote(method)));
     config.push_str(&format!("url = {}\n", quote(url)));
     config.push_str("write-out = \"\\n%{http_code}\"\n");

@@ -3157,6 +3157,10 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
     let content_root = find_content_root(&target);
     let defs_root = find_defs_root(&target);
     let wikis = target_wikis(&target, is_single_file);
+    if mode == "doi" {
+        println!("Check mode: {} | Target: {}", mode, target.display());
+        return crate::doi::run(&wikis, &check_root, &target, is_single_file);
+    }
     let term_index = build_term_index(&wikis);
 
     let mut broken_refs: Vec<(String, usize, String, String)> = Vec::new();

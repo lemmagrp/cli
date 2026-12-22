@@ -1,5 +1,6 @@
 mod cache;
 mod check;
+mod doi;
 mod fix;
 mod http;
 mod json;
