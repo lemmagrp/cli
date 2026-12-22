@@ -1,4 +1,5 @@
 mod cache;
+mod cachefile;
 mod check;
 mod doi;
 mod fix;
@@ -6,6 +7,7 @@ mod http;
 mod json;
 mod model;
 mod prompt;
+mod urls;
 
 use std::env;
 use std::path::Path;
@@ -37,7 +39,8 @@ fn main() {
                 .get(4)
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(30);
-            check::run(&mode, Path::new(&target), max_len)
+            let offline = args.iter().skip(4).any(|s| s == "--offline");
+            check::run(&mode, Path::new(&target), max_len, offline)
         }
         "fix-index" => {
             let target = match arg(&args, 2, "<path>") {

@@ -83,14 +83,18 @@ lemma <command> [options]
 | `lemma site serve` | Serve the built site |
 | `lemma site serve -w` / `--watch` | Watch content and rebuild automatically |
 | `lemma site deploy [-j\|--jobs <n>]` | Upload `dist/` to object storage (incremental, deletes removed files) |
-| `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, skill compliance, or DOIs |
+| `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, skill compliance, DOIs, or external URLs |
 | `lemma site fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
 | `lemma site move <+N\|-N> [-f\|--from <n>] [-t\|--to <n>]` | Shift numbered wiki filenames up (`+N`) or down (`-N`) |
 | `lemma member new\|ls\|get\|set\|rm` | Manage wiki authors (`name` and `url`) |
 | `lemma infra cache purge [-d\|--domain <domain>] [-z\|--zone <id>] [-u\|--url <url>] [-n\|--dry-run]` | Purge the Cloudflare cache for the site domain |
 | `lemma help [command]` | Show help |
 
-Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `idea`, `doi`, `all`.
+Check modes: `links`, `code`, `diagram`, `index`, `syntax`, `skill`, `terms`, `idea`, `doi`, `urls`, `all`.
+
+`lemma site check doi` validates DOI links in `block.ref` blocks through the DOI Handle API (`doi.org`), including DOIs embedded in publisher URLs. Results are cached in `.cache/doi.tsv` for 24 hours by default; set `LEMMA_DOI_CACHE_TTL` to change the TTL or pass `--offline` (or set `LEMMA_DOI_OFFLINE=1`) to use cached results only.
+
+`lemma site check urls` checks external HTTP(S) links in `block.ref` blocks (using the DOI API for `doi.org` links). Results are cached in `.cache/urls.tsv` for 24 hours by default (`LEMMA_URL_CACHE_TTL`); `--offline` or `LEMMA_URL_OFFLINE=1` uses cached results only. Blocked responses (HTTP 401/403/406/429/451) are reported separately and do not fail the check.
 Fix modes: `links`, `code`, `diagram`, `index`, `syntax`, `all`.
 
 `lemma site check index` verifies every glossary `index.wiki`: its globals, root directives, and the exact intro text before `# índice`, which must read `Aqui você encontra definições ligadas ao conceito de/do/da <conceito>`, with the appropriate contraction and where `<conceito>` is the page name.

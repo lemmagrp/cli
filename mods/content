@@ -152,21 +152,22 @@ __content__() {
     _lemma_check() {
         local mode="$1"
         shift 2>/dev/null || {
-            echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|doi|all> [path] [--max <number>]"
+            echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|doi|urls|all> [path] [--max <number>] [--offline]"
             return 1
         }
 
         case "$mode" in
-            links|code|diagram|index|syntax|skill|terms|idea|doi|all) ;;
+            links|code|diagram|index|syntax|skill|terms|idea|doi|urls|url|all) ;;
             *)
-                echo "Error: Unknown check subcommand '$mode'. Expected: links, code, diagram, index, syntax, skill, terms, idea, doi, or all."
-                echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|doi|all> [path] [--max <number>]"
+                echo "Error: Unknown check subcommand '$mode'. Expected: links, code, diagram, index, syntax, skill, terms, idea, doi, urls, or all."
+                echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|doi|urls|all> [path] [--max <number>] [--offline]"
                 return 1
                 ;;
         esac
 
         local target_path=""
         local max_len=30
+        local offline=0
 
         while [[ $# -gt 0 ]]; do
             case "$1" in
@@ -177,6 +178,10 @@ __content__() {
                     fi
                     max_len="$2"
                     shift 2
+                    ;;
+                --offline)
+                    offline=1
+                    shift
                     ;;
                 *)
                     if [[ -z "$target_path" ]]; then
@@ -197,7 +202,9 @@ __content__() {
             return 1
         fi
 
-        _lemma_core check "$mode" "$target_path" "$max_len"
+        local -a core_args=(check "$mode" "$target_path" "$max_len")
+        (( offline )) && core_args+=(--offline)
+        _lemma_core "${core_args[@]}"
     }
 
     _lemma_fix_index() {

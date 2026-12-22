@@ -1,11 +1,13 @@
+use crate::cachefile::{self, Entry};
 use crate::http;
 use crate::json::Json;
 use crate::model::*;
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-fn markdown_urls(value: &str) -> Vec<String> {
+pub(crate) fn markdown_urls(value: &str) -> Vec<String> {
     let bytes = value.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -79,26 +81,6 @@ fn encode_doi_path(doi: &str) -> String {
     out
 }
 
-fn doi_from_url(url: &str) -> Option<String> {
-    let rest = url.trim().split_once("://")?.1;
-    let (host, path) = rest.split_once('/')?;
-    let host = host.to_ascii_lowercase();
-    if !matches!(host.as_str(), "doi.org" | "www.doi.org" | "dx.doi.org") {
-        return None;
-    }
-    let path = path.split(['#', '?']).next().unwrap_or(path);
-    let path = path.trim_end_matches('/');
-    if path.is_empty() {
-        return None;
-    }
-    let doi = percent_decode(path);
-    if doi.starts_with("10.") {
-        Some(doi)
-    } else {
-        None
-    }
-}
-
 fn valid_doi_syntax(doi: &str) -> bool {
     let Some((prefix, suffix)) = doi.split_once('/') else {
         return false;
@@ -113,7 +95,72 @@ fn valid_doi_syntax(doi: &str) -> bool {
         && !suffix.is_empty()
 }
 
-fn check_one(doi: &str) -> Result<(), String> {
+fn strip_route_suffix(mut doi: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "/html",
+        "/pdf",
+        "/epub",
+        "/abs",
+        "/full",
+        "/abstract",
+        "/references",
+        "/figures",
+        "/xml",
+    ];
+    loop {
+        let lower = doi.to_ascii_lowercase();
+        let mut changed = false;
+        for suffix in SUFFIXES {
+            if lower.ends_with(suffix) && doi.len() > suffix.len() {
+                doi = &doi[..doi.len() - suffix.len()];
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return doi;
+        }
+    }
+}
+
+fn find_doi_in_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    for i in 0..bytes.len() {
+        if (i == 0 || bytes[i - 1] == b'/') && path[i..].starts_with("10.") {
+            let candidate = strip_route_suffix(&path[i..]);
+            if valid_doi_syntax(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn doi_from_url(url: &str) -> Option<String> {
+    let rest = url.trim().split_once("://")?.1;
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let path = path.split(['#', '?']).next().unwrap_or(path);
+    let decoded = percent_decode(path);
+    let decoded = decoded.trim_end_matches('/');
+    if matches!(host.as_str(), "doi.org" | "www.doi.org" | "dx.doi.org") {
+        let doi = strip_route_suffix(decoded);
+        if valid_doi_syntax(doi) {
+            return Some(doi.to_string());
+        }
+    }
+    find_doi_in_path(decoded)
+}
+
+pub(crate) fn is_doi_resolver_url(url: &str) -> bool {
+    let Some(rest) = url.trim().split_once("://") else {
+        return false;
+    };
+    let host = rest.1.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    matches!(host.as_str(), "doi.org" | "www.doi.org" | "dx.doi.org")
+}
+
+pub(crate) fn check_one(doi: &str) -> Result<(), String> {
     if !valid_doi_syntax(doi) {
         return Err("invalid DOI syntax".to_string());
     }
@@ -183,11 +230,30 @@ fn check_many(dois: &[String]) -> HashMap<String, Result<(), String>> {
     out
 }
 
+fn cache_ttl() -> u64 {
+    env::var("LEMMA_DOI_CACHE_TTL")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(24 * 60 * 60)
+}
+
+fn offline_requested(flag: bool) -> bool {
+    flag || cachefile::env_truthy("LEMMA_DOI_OFFLINE")
+}
+
+fn cacheable(result: &Result<(), String>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(message) => message == "DOI not found",
+    }
+}
+
 pub fn run(
     wikis: &[PathBuf],
     check_root: &Path,
     target: &Path,
     is_single_file: bool,
+    offline_flag: bool,
 ) -> i32 {
     let mut occurrences: Vec<(String, usize, String)> = Vec::new();
     for wf in wikis {
@@ -217,7 +283,65 @@ pub fn run(
         }
     }
 
-    let results = check_many(&unique);
+    let ttl = cache_ttl();
+    let cache_file = if ttl > 0 {
+        Some(cachefile::default_path(target, "doi.tsv"))
+    } else {
+        None
+    };
+    let mut cache = cache_file
+        .as_ref()
+        .map(|path| cachefile::load(path, ttl))
+        .unwrap_or_default();
+    let offline = offline_requested(offline_flag);
+
+    let mut results: HashMap<String, Result<(), String>> = HashMap::new();
+    let mut to_check: Vec<String> = Vec::new();
+    for doi in &unique {
+        let key = doi.to_ascii_lowercase();
+        if let Some(entry) = cache.get(&key) {
+            results.insert(
+                key,
+                if entry.ok {
+                    Ok(())
+                } else {
+                    Err(entry.message.clone())
+                },
+            );
+        } else if offline {
+            results.insert(key, Err("not in DOI cache (offline mode)".to_string()));
+        } else {
+            to_check.push(doi.clone());
+        }
+    }
+
+    if !to_check.is_empty() {
+        let checked = check_many(&to_check);
+        let now = cachefile::now_secs();
+        for (key, result) in checked {
+            if cache_file.is_some() && cacheable(&result) {
+                let (ok, message) = match &result {
+                    Ok(()) => (true, String::new()),
+                    Err(message) => (false, message.clone()),
+                };
+                cache.insert(
+                    key.clone(),
+                    Entry {
+                        timestamp: now,
+                        ok,
+                        message,
+                    },
+                );
+            }
+            results.insert(key, result);
+        }
+    }
+    if let Some(path) = cache_file.as_ref() {
+        if !offline {
+            cachefile::save(&path, &cache);
+        }
+    }
+
     let mut issues: Vec<(String, usize, String, String)> = Vec::new();
     for (rel, lno, doi) in occurrences {
         let key = doi.to_ascii_lowercase();

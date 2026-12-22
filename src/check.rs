@@ -3146,7 +3146,8 @@ fn idea_code_block_equalities(def_lines: &[Line<'_>], def_start_line: usize) -> 
     out
 }
 
-pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
+pub fn run(mode: &str, target: &Path, max_len: usize, offline: bool) -> i32 {
+    let mode = if mode == "url" { "urls" } else { mode };
     let target = canonical(target);
     let is_single_file = target.is_file();
     let check_root = if is_single_file {
@@ -3159,7 +3160,11 @@ pub fn run(mode: &str, target: &Path, max_len: usize) -> i32 {
     let wikis = target_wikis(&target, is_single_file);
     if mode == "doi" {
         println!("Check mode: {} | Target: {}", mode, target.display());
-        return crate::doi::run(&wikis, &check_root, &target, is_single_file);
+        return crate::doi::run(&wikis, &check_root, &target, is_single_file, offline);
+    }
+    if mode == "urls" {
+        println!("Check mode: {} | Target: {}", mode, target.display());
+        return crate::urls::run(&wikis, &check_root, &target, is_single_file, offline);
     }
     let term_index = build_term_index(&wikis);
 
