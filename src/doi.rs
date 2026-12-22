@@ -106,6 +106,11 @@ fn strip_route_suffix(mut doi: &str) -> &str {
         "/references",
         "/figures",
         "/xml",
+        ".html",
+        ".pdf",
+        ".full",
+        ".abstract",
+        ".short",
     ];
     loop {
         let lower = doi.to_ascii_lowercase();
@@ -136,6 +141,22 @@ fn find_doi_in_path(path: &str) -> Option<String> {
     None
 }
 
+fn trim_taylor_slug(doi: &str) -> &str {
+    let mut parts = doi.splitn(3, '/');
+    let _prefix = parts.next();
+    let _suffix = parts.next();
+    if parts.next().is_some() {
+        let end = doi
+            .match_indices('/')
+            .nth(1)
+            .map(|(idx, _)| idx)
+            .unwrap_or(doi.len());
+        &doi[..end]
+    } else {
+        doi
+    }
+}
+
 pub(crate) fn doi_from_url(url: &str) -> Option<String> {
     let rest = url.trim().split_once("://")?.1;
     let (host, path) = rest.split_once('/')?;
@@ -147,6 +168,17 @@ pub(crate) fn doi_from_url(url: &str) -> Option<String> {
         let doi = strip_route_suffix(decoded);
         if valid_doi_syntax(doi) {
             return Some(doi.to_string());
+        }
+    }
+    if matches!(
+        host.as_str(),
+        "taylorfrancis.com" | "www.taylorfrancis.com"
+    ) {
+        if let Some(doi) = find_doi_in_path(decoded) {
+            let doi = trim_taylor_slug(&doi);
+            if valid_doi_syntax(doi) {
+                return Some(doi.to_string());
+            }
         }
     }
     find_doi_in_path(decoded)
