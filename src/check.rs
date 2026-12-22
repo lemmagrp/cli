@@ -2375,7 +2375,7 @@ fn index_intro_issue(raw: &str, sub: &Path) -> Option<(usize, String)> {
     let concept = index_intro_concept(sub, raw);
     let prep = index_intro_preposition(&concept);
     let expected_plain = format!(
-        "Aqui apresentamos definições ligadas ao conceito {} {}",
+        "Aqui você encontra definições ligadas ao conceito {} {}",
         prep, concept
     );
     let norm = |s: &str| -> String {
@@ -2395,7 +2395,7 @@ fn index_intro_issue(raw: &str, sub: &Path) -> Option<(usize, String)> {
         return Some((
             first_line,
             format!(
-                "text before '# índice' must be 'Aqui apresentamos definições ligadas ao conceito {} {}'",
+                "text before '# índice' must be 'Aqui você encontra definições ligadas ao conceito {} {}'",
                 prep, concept
             ),
         ));
