@@ -223,28 +223,43 @@ __repo__() {
         case "${1:-}" in
             -h|--help) _lemma_help init; return 0 ;;
         esac
-        if (( $# != 1 )) || [[ -z "${1:-}" ]]; then
+        if (( $# > 1 )); then
             printf 'error: usage: lemma init <dir>\n' >&2
             return 1
         fi
 
-        local dir="$1"
-        _lemma_require_deps || return 1
-        mkdir -p "$dir" || return 1
-        local base
-        base="$(builtin cd -- "$dir" >/dev/null 2>&1 && builtin pwd -P)" || {
-            printf "error: could not access directory '%s'.\n" "$dir" >&2
-            return 1
-        }
-        local project="$base/lemma"
-
-        if [[ -d "$project/.git" || ( -d "$project/content" && -d "$project/src" ) ]]; then
-            printf 'log: website already exists in %s.\n' "$project"
+        local dir="${1:-}"
+        local project=""
+        if [[ -n "${LEMMA:-}" ]]; then
+            project="${LEMMA%/}"
+            if [[ "$project" != /* ]]; then
+                local cwd
+                cwd="$(builtin pwd -P)" || cwd="$PWD"
+                project="$cwd/$project"
+            fi
         else
-            if [[ -d "$project" && -n "$(ls -A "$project" 2>/dev/null)" ]]; then
-                printf 'error: %s already exists and is not empty.\n' "$project" >&2
+            if [[ -z "$dir" ]]; then
+                printf 'error: usage: lemma init <dir>\n' >&2
                 return 1
             fi
+            mkdir -p "$dir" || return 1
+            local base
+            base="$(builtin cd -- "$dir" >/dev/null 2>&1 && builtin pwd -P)" || {
+                printf "error: could not access directory '%s'.\n" "$dir" >&2
+                return 1
+            }
+            project="$base/lemma"
+        fi
+
+        _lemma_require_deps || return 1
+
+        if [[ -e "$project" && ! -d "$project" ]]; then
+            printf 'error: %s exists and is not a directory.\n' "$project" >&2
+            return 1
+        fi
+        if [[ -d "$project" && -n "$(ls -A "$project" 2>/dev/null)" ]]; then
+            printf 'log: using existing directory %s.\n' "$project"
+        else
             mkdir -p "$project" || return 1
             printf 'log: cloning lemmagrp/website into %s...\n' "$project"
             if ! git clone https://github.com/lemmagrp/website.git "$project"; then
