@@ -16,21 +16,20 @@
 #     source ~/.bashrc
 
 _lemma_install_main() {
-    set -euo pipefail
+    set -eo pipefail
 
-    local home="${HOME:?HOME is not set}"
-    local lemma_home="${LEMMA_HOME:-$home/.lemma}"
-    local cli_dir="$lemma_home/cli"
-    local rc_file="${BASHRC:-$home/.bashrc}"
-    local mark_begin="# >>> lemma >>>"
-    local mark_end="# <<< lemma <<<"
+    home="${HOME:?HOME is not set}"
+    lemma_home="${LEMMA_HOME:-$home/.lemma}"
+    cli_dir="$lemma_home/cli"
+    rc_file="${BASHRC:-$home/.bashrc}"
+    mark_begin="# >>> lemma >>>"
+    mark_end="# <<< lemma <<<"
 
     if (( BASH_VERSINFO[0] < 4 )); then
         printf 'error: bash >= 4 is required (found %s)\n' "$BASH_VERSION" >&2
         return 1
     fi
 
-    local dep
     for dep in curl tar; do
         if ! command -v "$dep" >/dev/null 2>&1; then
             printf 'error: missing %s!\n' "$dep" >&2
@@ -38,29 +37,27 @@ _lemma_install_main() {
         fi
     done
 
-    local url="${LEMMA_CLI_URL:-https://github.com/lemmagrp/cli}"
-    local ref="${LEMMA_CLI_REF:-main}"
-    local archive
+    url="${LEMMA_CLI_URL:-https://github.com/lemmagrp/cli}"
+    ref="${LEMMA_CLI_REF:-main}"
     case "$url" in
         *.tar.gz|*.tgz) archive="$url" ;;
         *) archive="${url%/}/archive/refs/heads/${ref}.tar.gz" ;;
     esac
 
     mkdir -p "$lemma_home"
-    local tmp
     tmp="$(mktemp -d "$lemma_home/.install.XXXXXX")"
     trap "rm -rf -- $(printf '%q' "$tmp")" EXIT
 
-    local local_src=""
+    local_src=""
     if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
-        local source_dir="${BASH_SOURCE[0]%/*}"
+        source_dir="${BASH_SOURCE[0]%/*}"
         [[ "$source_dir" == "${BASH_SOURCE[0]}" ]] && source_dir="."
         if [[ -f "$source_dir/init" ]]; then
             local_src="$(builtin cd -- "$source_dir" >/dev/null 2>&1 && builtin pwd -P)" || local_src=""
         fi
     fi
 
-    local src=""
+    src=""
     printf 'log: downloading lemma CLI from %s...\n' "${url%/}" >&2
     if curl -fsSL "$archive" -o "$tmp/cli.tar.gz"; then
         mkdir -p "$tmp/extract"
@@ -82,7 +79,7 @@ _lemma_install_main() {
         return 1
     fi
 
-    local staging="$lemma_home/.cli.new.$$"
+    staging="$lemma_home/.cli.new.$$"
     rm -rf "$staging"
     cp -a "$src" "$staging"
     if [[ -e "$cli_dir" || -L "$cli_dir" ]]; then
@@ -103,7 +100,7 @@ _lemma_install_main() {
     mkdir -p "$(dirname -- "$rc_file")"
     touch "$rc_file"
     if grep -qF "$mark_begin" "$rc_file"; then
-        local rc_tmp="$tmp/rc"
+        rc_tmp="$tmp/rc"
         awk -v begin="$mark_begin" -v end="$mark_end" '
             $0 == begin { skip = 1; next }
             $0 == end   { skip = 0; next }
