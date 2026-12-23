@@ -115,7 +115,7 @@ _lemma_install_main() {
         printf 'export LEMMA_HOME=%q\n' "$lemma_home"
         printf 'export PATH=%q:"$PATH"\n' "$lemma_home/bin"
         printf 'if [ -f %q ]; then\n' "$lemma_home/config"
-        printf '    . %q\n' "$lemma_home/config"
+        printf '    source %q\n' "$lemma_home/config"
         printf 'fi\n'
         printf 'if [ -f %q ]; then\n' "$cli_dir/init"
         printf '    source %q\n' "$cli_dir/init"

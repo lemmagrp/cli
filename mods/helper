@@ -13,10 +13,28 @@ __helper__() {
                 printf '%s\n' "$cur"
                 return 0
             fi
+            if [[ -d "$cur/website/content" && -d "$cur/website/src" ]]; then
+                printf '%s\n' "$cur/website"
+                return 0
+            fi
             [[ "$cur" == "/" ]] && break
             cur="$(dirname -- "$cur")"
         done
         printf '%s\n' "$dir"
+    }
+
+    _lemma_website_root() {
+        local workspace="${1%/}"
+        [[ -n "$workspace" ]] || workspace="/"
+        if [[ -d "$workspace/content" && -d "$workspace/src" ]]; then
+            printf '%s\n' "$workspace"
+        elif [[ -d "$workspace/website" ]]; then
+            printf '%s\n' "$workspace/website"
+        elif [[ -d "$workspace/.git" ]]; then
+            printf '%s\n' "$workspace"
+        else
+            printf '%s\n' "$workspace/website"
+        fi
     }
 
     _lemma_configure() {
@@ -31,7 +49,7 @@ __helper__() {
         if [[ -n "${LEMMA_PROJECT:-}" ]]; then
             LEMMA_ROOT="$(_lemma_find_root)"
         elif [[ -n "${LEMMA:-}" ]]; then
-            LEMMA_ROOT="${LEMMA%/}"
+            LEMMA_ROOT="$(_lemma_website_root "${LEMMA%/}")"
         else
             LEMMA_ROOT="$(_lemma_find_root)"
         fi

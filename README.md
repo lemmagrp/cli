@@ -28,7 +28,7 @@ lemma init <dir>
 
 The above:
 1. uses `$LEMMA` as the workspace when it is already set; otherwise creates `<dir>/lemma` and sets `$LEMMA=<dir>/lemma`;
-2. clones `lemmagrp/website` into a new or empty workspace (or reuses an existing non-empty workspace);
+2. clones `lemmagrp/website` into `$LEMMA/website` (or reuses the existing website repository);
 3. installs `omni` and `wiki` under `$HOME/.lemma/omni`;
 4. configures the website in `$HOME/.lemma/omni/omnirc`.
 

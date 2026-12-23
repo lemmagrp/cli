@@ -257,12 +257,22 @@ __repo__() {
             printf 'error: %s exists and is not a directory.\n' "$project" >&2
             return 1
         fi
-        if [[ -d "$project" && -n "$(ls -A "$project" 2>/dev/null)" ]]; then
+        mkdir -p "$project" || return 1
+
+        local website="$project/website"
+        if [[ -d "$project/content" && -d "$project/src" ]] || [[ -d "$project/.git" ]]; then
+            # Legacy layout: the workspace itself is the website repository.
             printf 'log: using existing directory %s.\n' "$project"
+        elif [[ -d "$website" && -n "$(ls -A "$website" 2>/dev/null)" ]]; then
+            printf 'log: using existing website repository %s.\n' "$website"
         else
-            mkdir -p "$project" || return 1
-            printf 'log: cloning lemmagrp/website into %s...\n' "$project"
-            if ! git clone https://github.com/lemmagrp/website.git "$project"; then
+            if [[ -e "$website" && ! -d "$website" ]]; then
+                printf 'error: %s exists and is not a directory.\n' "$website" >&2
+                return 1
+            fi
+            mkdir -p "$website" || return 1
+            printf 'log: cloning lemmagrp/website into %s...\n' "$website"
+            if ! git clone https://github.com/lemmagrp/website.git "$website"; then
                 printf 'error: failed to clone lemmagrp/website.\n' >&2
                 return 1
             fi
@@ -306,7 +316,11 @@ __repo__() {
 
         local target="$LEMMA/$repo"
         if [[ -e "$target" || -L "$target" ]]; then
-            printf "error: %s already exists.\n" "$target" >&2
+            if [[ -d "$target" ]]; then
+                printf 'log: using existing repository %s.\n' "$target"
+                return 0
+            fi
+            printf "error: %s exists and is not a directory.\n" "$target" >&2
             return 1
         fi
 

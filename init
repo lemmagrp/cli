@@ -174,9 +174,10 @@ EOF
 Usage: lemma init <dir>
 
 Uses $LEMMA as the workspace when it is already set; otherwise creates
-<dir>/lemma. Clones lemmagrp/website into an empty or new workspace, sets
+<dir>/lemma. Clones lemmagrp/website into $LEMMA/website when needed, sets
 $LEMMA to the workspace, installs omni and wiki under $HOME/.lemma/omni, and
-configures the website. All lemma caches live under $HOME/.lemma/cache.
+configures the website repository at $LEMMA/website. All lemma caches live
+under $HOME/.lemma/cache.
 EOF
                 ;;
             clone)
