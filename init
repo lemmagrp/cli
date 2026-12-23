@@ -68,7 +68,7 @@ Site:
         [-c|--cold]          Remove dist/ and incremental caches, restore all pages
         [-p|--publish|--polish]
                              Cold restore/build with HTML minification
-  site deploy [-j|--jobs <n>]  Upload dist/ to object storage
+  site deploy [-j|--jobs <n>]  Build with -p, then upload dist/ to object storage
   site check <mode> [path] [--max <n>]   Check links, code, diagram, index, syntax, doi or urls
   site fix <mode> [path] [--max <n>]     Fix links, code, diagram, index or syntax
   site move <+N|-N>          Shift numbered filenames up (+) or down (-)
@@ -129,7 +129,9 @@ EOF
                         cat <<'EOF'
 Usage: lemma site deploy [-j|--jobs <n>]
 
-  -j, --jobs <n>       Number of files uploaded concurrently (default: CPU count)
+Builds the site with `lemma site build -p` before uploading.
+
+  -j, --jobs <n>       Number of files uploaded concurrently (default: half CPU count)
 EOF
                         ;;
                     check) printf 'Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|doi|urls|all> [path] [--max <number>] [--offline]\n' ;;
