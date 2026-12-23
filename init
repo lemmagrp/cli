@@ -2,13 +2,11 @@
 
 # lemma - repository and content tooling for the omni framework.
 #
-# This file is the omni tool entrypoint. Install it with:
+# Install the CLI with the repository installer:
 #
-#     omni tools use -u https://github.com/lemmagrp/cli.git lemma
+#     source <(curl -fsSL https://raw.githubusercontent.com/lemmagrp/cli/main/install)
 #
-# or, from a local checkout:
-#
-#     omni tools use -p /path/to/cli lemma
+# The CLI is installed under $HOME/.lemma/cli.
 
 _lemma_source="${BASH_SOURCE[0]}"
 case "$_lemma_source" in
@@ -58,9 +56,10 @@ __lemma__() {
 Usage: lemma <command> [options]
 
 Project:
-  install                    Install omni and the wiki tool in .omni
-  update [-a|--all]          Update the lemma CLI; with -a, reinstall omni and wiki
-  uninstall                  Remove .omni and the .bashrc loader
+  init <dir>                 Create and configure <dir>/lemma (sets $LEMMA)
+  clone <repo>               Clone cli, infra or papers into $LEMMA/<repo>
+  update <cli|wiki|all>      Update the CLI, omni/wiki, or both
+  uninstall                  Remove omni/wiki and the .bashrc loader
 
 Site:
   site build                 Incremental build (unminified)
@@ -170,16 +169,34 @@ EOF
                         return 1 ;;
                 esac
                 ;;
-            update)
+            init)
                 cat <<'EOF'
-Usage: lemma update [-a|--all]
+Usage: lemma init <dir>
 
-Update the lemma CLI to the latest version.
-With -a/--all, also reinstall the project-local omni framework and wiki tool.
+Creates <dir>/lemma, clones lemmagrp/website into it, sets $LEMMA to
+<dir>/lemma, installs omni and wiki under $HOME/.lemma/omni, and configures
+the website. All lemma caches live under $HOME/.lemma/cache.
 EOF
                 ;;
-            install|uninstall)
-                printf 'Usage: lemma %s\n' "$cmd"
+            clone)
+                cat <<'EOF'
+Usage: lemma clone <repo>
+
+Clone a lemmagrp repository into $LEMMA/<repo>.
+Available repositories: cli, infra, papers.
+EOF
+                ;;
+            update)
+                cat <<'EOF'
+Usage: lemma update <cli|wiki|all>
+
+  cli    Update the lemma CLI in $HOME/.lemma/cli
+  wiki   Update omni and wiki in $HOME/.lemma/omni
+  all    Update the CLI, omni, and wiki
+EOF
+                ;;
+            uninstall)
+                printf 'Usage: lemma uninstall\n'
                 ;;
             build|check|fix|rebuild|serve|move)
                 printf "error: 'lemma %s' moved to 'lemma site %s'.\n" "$cmd" "$cmd" >&2
@@ -207,11 +224,12 @@ EOF
         (( $# > 0 )) && shift
 
         case "$cmd" in
-            install)   ( _lemma_install "$@" ) ;;
+            init)      _lemma_init "$@" ;;
+            clone)     _lemma_clone "$@" ;;
             update)
                 ( _lemma_update "$@" )
                 local status=$?
-                local init="$LEMMA_OMNI_DIR/tools/lemma/init"
+                local init="$LEMMA_CLI_DIR/init"
                 if (( status == 0 )) && [[ -f "$init" ]]; then
                     source "$init" >/dev/null 2>&1 \
                         && __lemma__ >/dev/null 2>&1 \
@@ -280,15 +298,24 @@ EOF
         prev="${COMP_WORDS[COMP_CWORD-1]}"
 
         if (( COMP_CWORD == 1 )); then
-            COMPREPLY=( $(compgen -W "install update uninstall site member infra help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "init clone update uninstall site member infra help" -- "$cur") )
             return 0
         fi
 
         case "${COMP_WORDS[1]}" in
+            init)
+                COMPREPLY=( $(compgen -d -- "$cur") )
+                return 0
+                ;;
+            clone)
+                if (( COMP_CWORD == 2 )); then
+                    COMPREPLY=( $(compgen -W "cli infra papers" -- "$cur") )
+                fi
+                return 0
+                ;;
             update)
-                if [[ "$cur" == -* ]]; then
-                    COMPREPLY=( $(compgen -W "-a --all" -- "$cur") )
-                    return 0
+                if (( COMP_CWORD == 2 )); then
+                    COMPREPLY=( $(compgen -W "cli wiki all" -- "$cur") )
                 fi
                 return 0
                 ;;
@@ -423,7 +450,7 @@ EOF
                 return 0
                 ;;
             help)
-                COMPREPLY=( $(compgen -W "install update uninstall site member infra" -- "$cur") )
+                COMPREPLY=( $(compgen -W "init clone update uninstall site member infra" -- "$cur") )
                 return 0
                 ;;
         esac

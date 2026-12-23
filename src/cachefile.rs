@@ -30,6 +30,19 @@ pub fn env_truthy(name: &str) -> bool {
 }
 
 pub fn default_path(target: &Path, filename: &str) -> PathBuf {
+    if let Ok(cache_dir) = env::var("LEMMA_CACHE_DIR") {
+        if !cache_dir.trim().is_empty() {
+            return PathBuf::from(cache_dir).join(filename);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home)
+                .join(".lemma")
+                .join("cache")
+                .join(filename);
+        }
+    }
     if let Some(content_root) = find_content_root(target) {
         if let Some(root) = content_root.parent() {
             return root.join(".cache").join(filename);

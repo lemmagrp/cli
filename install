@@ -1,0 +1,173 @@
+#! /usr/bin/env bash
+#
+# Install the lemma CLI under $HOME/.lemma/cli.
+#
+# The script downloads the lemmagrp/cli repository directly from GitHub with
+# curl, installs it in $HOME/.lemma/cli, creates a wrapper in
+# $HOME/.lemma/bin/lemma, and registers a loader block in ~/.bashrc.
+#
+# Run it in the current shell so `lemma` is available immediately:
+#
+#     source <(curl -fsSL https://raw.githubusercontent.com/lemmagrp/cli/main/install)
+#
+# Or execute it and reload your shell:
+#
+#     curl -fsSL https://raw.githubusercontent.com/lemmagrp/cli/main/install | bash
+#     source ~/.bashrc
+
+_lemma_install_main() {
+    set -euo pipefail
+
+    local home="${HOME:?HOME is not set}"
+    local lemma_home="${LEMMA_HOME:-$home/.lemma}"
+    local cli_dir="$lemma_home/cli"
+    local rc_file="${BASHRC:-$home/.bashrc}"
+    local mark_begin="# >>> lemma >>>"
+    local mark_end="# <<< lemma <<<"
+
+    if (( BASH_VERSINFO[0] < 4 )); then
+        printf 'error: bash >= 4 is required (found %s)\n' "$BASH_VERSION" >&2
+        return 1
+    fi
+
+    local dep
+    for dep in curl tar; do
+        if ! command -v "$dep" >/dev/null 2>&1; then
+            printf 'error: missing %s!\n' "$dep" >&2
+            return 1
+        fi
+    done
+
+    local url="${LEMMA_CLI_URL:-https://github.com/lemmagrp/cli}"
+    local ref="${LEMMA_CLI_REF:-main}"
+    local archive
+    case "$url" in
+        *.tar.gz|*.tgz) archive="$url" ;;
+        *) archive="${url%/}/archive/refs/heads/${ref}.tar.gz" ;;
+    esac
+
+    mkdir -p "$lemma_home"
+    local tmp
+    tmp="$(mktemp -d "$lemma_home/.install.XXXXXX")"
+    trap "rm -rf -- $(printf '%q' "$tmp")" EXIT
+
+    local local_src=""
+    if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+        local source_dir="${BASH_SOURCE[0]%/*}"
+        [[ "$source_dir" == "${BASH_SOURCE[0]}" ]] && source_dir="."
+        if [[ -f "$source_dir/init" ]]; then
+            local_src="$(builtin cd -- "$source_dir" >/dev/null 2>&1 && builtin pwd -P)" || local_src=""
+        fi
+    fi
+
+    local src=""
+    printf 'log: downloading lemma CLI from %s...\n' "${url%/}" >&2
+    if curl -fsSL "$archive" -o "$tmp/cli.tar.gz"; then
+        mkdir -p "$tmp/extract"
+        if ! tar -xzf "$tmp/cli.tar.gz" -C "$tmp/extract"; then
+            printf 'error: failed to extract the lemma CLI archive.\n' >&2
+            return 1
+        fi
+        src="$(find "$tmp/extract" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+    elif [[ -n "$local_src" ]]; then
+        printf 'warning: download failed; installing lemma CLI from local checkout %s\n' "$local_src" >&2
+        src="$local_src"
+    else
+        printf 'error: failed to download lemma CLI from %s\n' "$archive" >&2
+        return 1
+    fi
+
+    if [[ -z "$src" || ! -f "$src/init" ]]; then
+        printf 'error: lemma CLI source does not contain init.\n' >&2
+        return 1
+    fi
+
+    local staging="$lemma_home/.cli.new.$$"
+    rm -rf "$staging"
+    cp -a "$src" "$staging"
+    if [[ -e "$cli_dir" || -L "$cli_dir" ]]; then
+        rm -rf "$cli_dir"
+    fi
+    mv "$staging" "$cli_dir"
+    chmod +x "$cli_dir/init" 2>/dev/null || true
+    [[ -f "$cli_dir/install" ]] && chmod +x "$cli_dir/install" 2>/dev/null || true
+    printf 'done: lemma CLI installed in %s\n' "$cli_dir"
+
+    mkdir -p "$lemma_home/bin"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'exec "${BASH:-bash}" %q "$@"\n' "$cli_dir/init"
+    } > "$lemma_home/bin/lemma"
+    chmod +x "$lemma_home/bin/lemma"
+
+    mkdir -p "$(dirname -- "$rc_file")"
+    touch "$rc_file"
+    if grep -qF "$mark_begin" "$rc_file"; then
+        local rc_tmp="$tmp/rc"
+        awk -v begin="$mark_begin" -v end="$mark_end" '
+            $0 == begin { skip = 1; next }
+            $0 == end   { skip = 0; next }
+            !skip       { print }
+        ' "$rc_file" > "$rc_tmp"
+        cat "$rc_tmp" > "$rc_file"
+    fi
+
+    {
+        printf '\n%s\n' "$mark_begin"
+        printf '# Load the lemma CLI from the global installation.\n'
+        printf 'export LEMMA_HOME=%q\n' "$lemma_home"
+        printf 'export PATH=%q:"$PATH"\n' "$lemma_home/bin"
+        printf 'if [ -f %q ]; then\n' "$lemma_home/config"
+        printf '    . %q\n' "$lemma_home/config"
+        printf 'fi\n'
+        printf 'if [ -f %q ]; then\n' "$cli_dir/init"
+        printf '    source %q\n' "$cli_dir/init"
+        printf '    __lemma__\n'
+        printf '    if declare -f __clean >/dev/null 2>&1; then\n'
+        printf '        __init lemma 2>/dev/null || true\n'
+        printf '        __clean lemma\n'
+        printf '    else\n'
+        printf '        __lemma__.__init__\n'
+        printf '    fi\n'
+        printf 'fi\n'
+        printf '%s\n' "$mark_end"
+    } >> "$rc_file"
+    printf 'done: %s now loads %s\n' "$rc_file" "$cli_dir/init"
+}
+
+_lemma_install_is_sourced() {
+    [[ -n "${BASH_SOURCE[0]:-}" && "${BASH_SOURCE[0]}" != "$0" ]]
+}
+
+if _lemma_install_is_sourced; then
+    if ! ( _lemma_install_main "$@" ); then
+        unset -f _lemma_install_is_sourced 2>/dev/null || true
+        return 1
+    fi
+    _lemma_install_home="${LEMMA_HOME:-$HOME/.lemma}"
+    export LEMMA_HOME="$_lemma_install_home"
+    case ":$PATH:" in
+        *":$_lemma_install_home/bin:"*) ;;
+        *) export PATH="$_lemma_install_home/bin:$PATH" ;;
+    esac
+    if [[ -f "$_lemma_install_home/config" ]]; then
+        # shellcheck disable=SC1090
+        source "$_lemma_install_home/config"
+    fi
+    if [[ -f "$_lemma_install_home/cli/init" ]]; then
+        # shellcheck disable=SC1090
+        source "$_lemma_install_home/cli/init"
+        __lemma__
+        __lemma__.__init__
+    fi
+    printf 'done: lemma is available in this shell.\n'
+    unset _lemma_install_home
+else
+    _lemma_install_main "$@"
+    rc_file="${BASHRC:-${HOME:?HOME is not set}/.bashrc}"
+    printf '\nlemma CLI is installed.\n'
+    printf 'To load it in this shell, run: source %q\n' "$rc_file"
+    printf 'Then try: lemma help\n'
+fi
+
+unset -f _lemma_install_main _lemma_install_is_sourced 2>/dev/null || true
