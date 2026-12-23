@@ -63,29 +63,9 @@ __helper__() {
 
 _lemma_core() {
     local core="$_LEMMA_DIR/bin/core"
-    local rebuild=0
-    [[ ! -x "$core" ]] && rebuild=1
-    if (( rebuild == 0 )) && [[ -d "$_LEMMA_DIR/src" ]]; then
-        [[ -n "$(find "$_LEMMA_DIR/src" -type f -newer "$core" -print -quit 2>/dev/null)" ]] && rebuild=1
-    fi
-    if (( rebuild == 1 )); then
-        if ! command -v rustc >/dev/null 2>&1; then
-            if [[ ! -x "$core" ]]; then
-                printf 'error: rustc not found (needed to compile the lemma core).\n' >&2
-                return 1
-            fi
-            printf 'warning: rustc not found; using the existing lemma core.\n' >&2
-        else
-            mkdir -p "$_LEMMA_DIR/bin" || return 1
-            if ! rustc -C opt-level=3 -C strip=debuginfo --edition=2021 \
-                "$_LEMMA_DIR/src/main.rs" -o "$core"; then
-                if [[ ! -x "$core" ]]; then
-                    printf 'error: could not compile the lemma core.\n' >&2
-                    return 1
-                fi
-                printf 'warning: could not recompile the lemma core; using the existing binary.\n' >&2
-            fi
-        fi
+    if [[ ! -x "$core" ]]; then
+        printf 'error: lemma core binary not found at %s\n' "$core" >&2
+        return 1
     fi
     "$core" "$@"
 }
@@ -156,27 +136,6 @@ _lemma_run_isolated() {
         _lemma_configure
         "$lemma_fn" "$@"
     ' lemma "$LEMMA_INIT_PATH" "$LEMMA_ROOT" "$fn" "$@"
-}
-
-_lemma_refresh_wiki_builder() {
-    local builder="$LEMMA_WIKI_TOOL/bin/builder"
-    [[ -x "$builder" ]] || return 0
-    [[ -f "$LEMMA_WIKI_TOOL/src/main.rs" ]] || return 0
-    [[ -n "$(find "$LEMMA_WIKI_TOOL/src" -type f -newer "$builder" -print -quit 2>/dev/null)" ]] || return 0
-
-    if ! command -v rustc >/dev/null 2>&1; then
-        printf 'warning: the wiki builder is older than its sources, but rustc is missing; using it as is.\n' >&2
-        return 0
-    fi
-
-    printf 'log: recompiling the wiki builder...\n'
-    mkdir -p "$LEMMA_WIKI_TOOL/bin" || return 1
-    if ! rustc -C opt-level=3 -C strip=debuginfo --edition=2021 \
-        "$LEMMA_WIKI_TOOL/src/main.rs" -o "$builder"; then
-        printf 'warning: could not recompile the wiki builder; using the existing binary.\n' >&2
-        return 0
-    fi
-    chmod +x "$builder" || return 1
 }
 
 _lemma_require_deploy_env() {
