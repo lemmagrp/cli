@@ -2882,9 +2882,56 @@ fn skill_block_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
     out.extend(with_symbol_link_issues(block));
     out.extend(entity_gender_issues(block));
     out.extend(expression_citation_issues(block));
+    out.extend(given_item_prefix_issues(block));
 
     out
 }
+
+fn given_item_prefix_issues(block: &[Line<'_>]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let Some(given_idx) = field_line_index(block, "given") else {
+        return out;
+    };
+    let mut items: Vec<(usize, usize, &str)> = Vec::new();
+    for (offset, line) in block.iter().enumerate().skip(given_idx + 1) {
+        let m = marker_line(line.text);
+        if m.prefix_count == 0 {
+            continue;
+        }
+        if m.prefix_count == 1 && is_field_line(m.rest) {
+            break;
+        }
+        let rest = m.rest;
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == 0 || i >= bytes.len() || bytes[i] != b'.' {
+            continue;
+        }
+        let indent = item_indent(line.text).unwrap_or(0);
+        items.push((offset, indent, &rest[i + 1..].trim_start()));
+    }
+    let Some(min_indent) = items.iter().map(|(_, indent, _)| *indent).min() else {
+        return out;
+    };
+    for (offset, indent, body) in items {
+        if indent != min_indent {
+            continue;
+        }
+        let lower = body.to_ascii_lowercase();
+        if !(lower.starts_with("um ") || lower.starts_with("uma ")) {
+            out.push((
+                offset,
+                "given item must start with 'um' or 'uma' and declare a single entity"
+                    .to_string(),
+            ));
+        }
+    }
+    out
+}
+
 
 fn code_body(line: &str) -> &str {
     let mut rest = line;
@@ -3144,6 +3191,830 @@ fn idea_code_block_equalities(def_lines: &[Line<'_>], def_start_line: usize) -> 
         i = j + 1;
     }
     out
+}
+
+
+struct PesquisaSection {
+    name: String,
+    heading_line: usize,
+    start_line: usize,
+    end_line: usize,
+}
+
+fn pesquisa_section_name(raw: &str) -> String {
+    let lower = raw.trim().to_lowercase();
+    let plain = strip_accents(&lower);
+    plain
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn pesquisa_sections(ls: &[Line<'_>]) -> Vec<PesquisaSection> {
+    let mut heads: Vec<(String, usize)> = Vec::new();
+    for (idx, line) in ls.iter().enumerate() {
+        let t = line.text.trim_start();
+        if t.starts_with('#') && !t.starts_with("#!") {
+            let rest = t.trim_start_matches('#').trim();
+            let name = pesquisa_section_name(rest);
+            if !name.is_empty() {
+                heads.push((name, idx));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, (name, line_idx)) in heads.iter().enumerate() {
+        let end_line = heads.get(i + 1).map(|(_, n)| *n).unwrap_or(ls.len());
+        out.push(PesquisaSection {
+            name: name.clone(),
+            heading_line: *line_idx,
+            start_line: *line_idx + 1,
+            end_line,
+        });
+    }
+    out
+}
+
+fn pesquisa_section<'a>(sections: &'a [PesquisaSection], name: &str) -> Option<&'a PesquisaSection> {
+    sections.iter().find(|s| s.name == name)
+}
+
+fn pesquisa_expected_context(wf: &Path, content_root: Option<&Path>) -> Option<String> {
+    let root = content_root?;
+    let rel = wf.strip_prefix(root).ok()?;
+    let mut comps = rel.components();
+    let first = comps.next()?.as_os_str().to_string_lossy();
+    if clean_num_prefix(&first) != "pesquisa" {
+        return None;
+    }
+    let area = comps.next()?.as_os_str().to_string_lossy();
+    let area = clean_num_prefix(&area).to_lowercase();
+    Some(format!("pesquisa/{}", norm_ctx(&area).to_lowercase()))
+}
+
+fn pesquisa_context_matches(actual: &str, expected: &str) -> bool {
+    let actual = norm_ctx(actual).to_lowercase();
+    let expected = expected.to_lowercase();
+    actual == expected || actual.starts_with(&format!("{}/", expected))
+}
+
+fn pesquisa_split_props(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            cur.push(ch);
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            cur.push(ch);
+        } else if ch == ',' {
+            let t = cur.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
+    }
+    out
+}
+
+fn pesquisa_strip_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2 {
+        let b = t.as_bytes();
+        if (b[0] == b'"' && b[b.len() - 1] == b'"')
+            || (b[0] == b'\'' && b[b.len() - 1] == b'\'')
+        {
+            return t[1..t.len() - 1].trim();
+        }
+    }
+    t
+}
+
+fn pesquisa_parse_node(rest: &str) -> Result<(String, f64, f64), String> {
+    let body = rest
+        .strip_prefix("node:")
+        .ok_or_else(|| "invalid node line".to_string())?;
+    let tokens = pesquisa_split_props(body);
+    if tokens.is_empty() {
+        return Err("empty node declaration".to_string());
+    }
+    let id = pesquisa_strip_quotes(&tokens[0]).to_string();
+    if id.is_empty() {
+        return Err("node without identifier".to_string());
+    }
+    let mut x = 0.0f64;
+    let mut y = 0.0f64;
+    let mut x_set = false;
+    let mut y_set = false;
+    for tok in tokens.iter().skip(1) {
+        if let Some((k, v)) = tok.split_once('=') {
+            let key = k.trim();
+            let val = pesquisa_strip_quotes(v);
+            match key {
+                "x" => {
+                    x = val
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid x coordinate '{}' on node '{}'", val, id))?;
+                    x_set = true;
+                }
+                "y" => {
+                    y = val
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid y coordinate '{}' on node '{}'", val, id))?;
+                    y_set = true;
+                }
+                _ => {}
+            }
+        } else {
+            let clean = pesquisa_strip_quotes(tok);
+            if let Ok(num) = clean.parse::<f64>() {
+                if !x_set {
+                    x = num;
+                    x_set = true;
+                } else if !y_set {
+                    y = num;
+                    y_set = true;
+                }
+            }
+        }
+    }
+    Ok((id, x, y))
+}
+
+fn pesquisa_parse_arrow(rest: &str) -> Result<(String, String, String), String> {
+    let (cmd, body) = if let Some(b) = rest.strip_prefix("2-arrow:") {
+        ("2-arrow", b)
+    } else if let Some(b) = rest.strip_prefix("arrow:") {
+        ("arrow", b)
+    } else {
+        return Err("invalid arrow line".to_string());
+    };
+    let tokens = pesquisa_split_props(body);
+    let mut positional: Vec<String> = Vec::new();
+    let mut src = String::new();
+    let mut tgt = String::new();
+    let mut label = String::new();
+    for tok in &tokens {
+        if let Some((k, v)) = tok.split_once('=') {
+            let key = k.trim();
+            let val = pesquisa_strip_quotes(v);
+            match key {
+                "source" | "s" => src = val.to_string(),
+                "target" | "t" => tgt = val.to_string(),
+                "label" => {
+                    let mut v = val;
+                    if let Some(s) = v.strip_prefix('^') {
+                        v = s;
+                    } else if let Some(s) = v.strip_prefix('_') {
+                        v = s;
+                    }
+                    label = pesquisa_strip_quotes(v).to_string();
+                }
+                _ => {}
+            }
+        } else {
+            positional.push(pesquisa_strip_quotes(tok).to_string());
+        }
+    }
+    if src.is_empty() || tgt.is_empty() {
+        if positional.len() >= 3 {
+            if src.is_empty() {
+                src = positional[1].clone();
+            }
+            if tgt.is_empty() {
+                tgt = positional[2].clone();
+            }
+        } else if positional.len() == 2 {
+            if src.is_empty() {
+                src = positional[0].clone();
+            }
+            if tgt.is_empty() {
+                tgt = positional[1].clone();
+            }
+        }
+    }
+    if src.is_empty() || tgt.is_empty() {
+        return Err(format!("{} without valid source/target", cmd));
+    }
+    if label.is_empty() {
+        return Err(format!("arrow ({} -> {}) without label", src, tgt));
+    }
+    Ok((src, tgt, label))
+}
+
+fn pesquisa_tokens(s: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "a", "as", "o", "os", "um", "uma", "uns", "umas", "de", "da", "do",
+        "das", "dos", "e", "em", "no", "na", "nos", "nas", "ao", "aos", "para",
+        "por", "que", "se", "ou", "como", "entre", "sobre",
+    ];
+    let lower = strip_accents(&s.to_lowercase());
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if cur.is_empty() {
+            return;
+        }
+        let raw = std::mem::take(cur);
+        if !STOP.contains(&raw.as_str()) {
+            out.push(pesquisa_singularize(&raw));
+        }
+    };
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch);
+        } else {
+            flush(&mut cur, &mut out);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn pesquisa_singularize(w: &str) -> String {
+    if w.len() <= 3 {
+        return w.to_string();
+    }
+    if let Some(stem) = w.strip_suffix("oes") {
+        return format!("{}ao", stem);
+    }
+    if let Some(stem) = w.strip_suffix("aes") {
+        return format!("{}ao", stem);
+    }
+    if let Some(stem) = w.strip_suffix("ais") {
+        return format!("{}al", stem);
+    }
+    if let Some(stem) = w.strip_suffix("eis") {
+        return format!("{}el", stem);
+    }
+    if let Some(stem) = w.strip_suffix("ois") {
+        return format!("{}ol", stem);
+    }
+    if let Some(stem) = w.strip_suffix("uis") {
+        return format!("{}ul", stem);
+    }
+    if let Some(stem) = w.strip_suffix("ns") {
+        return format!("{}m", stem);
+    }
+    if w.ends_with('s') && !w.ends_with("ss") {
+        return w[..w.len() - 1].to_string();
+    }
+    w.to_string()
+}
+
+fn pesquisa_visible_text(line: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    let chars: Vec<char> = line.chars().collect();
+    let mut in_code = false;
+    let mut in_math = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if in_code {
+            i += 1;
+            continue;
+        }
+        if ch == '$' {
+            in_math = !in_math;
+            i += 1;
+            continue;
+        }
+        if in_math {
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len() && ch == '{' && chars[i + 1] == '{' {
+            let mut j = i + 2;
+            while j + 1 < chars.len() {
+                if chars[j] == '}' && chars[j + 1] == '}' {
+                    j += 2;
+                    break;
+                }
+                j += 1;
+            }
+            out.push(' ');
+            i = j;
+            continue;
+        }
+        if ch == '[' {
+            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let close = i + 1 + close_rel;
+                if close + 1 < chars.len() && chars[close + 1] == '(' {
+                    if let Some(end_rel) = chars[close + 2..].iter().position(|&c| c == ')') {
+                        out.push(' ');
+                        i = close + 2 + end_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if ch == '_' || ch == '*' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn pesquisa_block_ranges(raw: &str) -> Vec<BlockSpan> {
+    let all = lines(raw);
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for (idx, line) in all.iter().enumerate() {
+        if let Some(tag) = parse_block_tag(line.text, false) {
+            if tag.name == "end" {
+                if let Some(start) = stack.pop() {
+                    if stack.is_empty() {
+                        out.push(BlockSpan { start_line: start, end_line: idx });
+                    }
+                }
+            } else {
+                stack.push(idx);
+            }
+        }
+    }
+    out
+}
+
+fn pesquisa_collect_def_links(raw: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut pos = 0usize;
+    while let Some(rel) = raw[pos..].find("{{") {
+        let start = pos + rel;
+        let after = start + 2;
+        let Some(end_rel) = raw[after..].find("}}") else {
+            break;
+        };
+        let inner = raw[after..after + end_rel].trim();
+        if let Some(rest) = inner.strip_prefix("def:") {
+            if let Some((target, _)) = rest.split_once(':') {
+                let target = target.trim();
+                if let Some((ctx, term)) = target.split_once('.') {
+                    out.insert(format!(
+                        "{}.{}",
+                        norm_ctx(ctx).to_lowercase(),
+                        norm_slug(term).to_lowercase()
+                    ));
+                } else {
+                    out.insert(target.to_string());
+                }
+            }
+        }
+        pos = after + end_rel + 2;
+    }
+    out
+}
+
+fn pesquisa_missing_link_issues(
+    wf: &Path,
+    raw: &str,
+    def_index: &TermIndex,
+    rel: &str,
+) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    const GENERIC_SINGLE: &[&str] = &[
+        "aberto", "abstrata", "associativa", "axioma", "base", "cadeia", "caso",
+        "categoria", "caminho", "classe", "classica", "combinador", "composicao",
+        "comutativa", "conexao", "cone", "conjunto", "contexto", "continuo",
+        "cobertura", "derivacao", "diagrama", "diferente", "direita", "discreto",
+        "distributividade", "dominio", "dual", "elemento", "espaco", "estrutura",
+        "estrita", "existencia", "extensao", "familia", "fechado", "finita",
+        "finito", "fechada", "funcional", "funcao", "geral", "gramatica", "grau",
+        "hipotese", "igual", "imagem", "infinita", "infinito", "interpretacao",
+        "involucao", "isomorfismo", "iterada", "linguagem", "linear", "linha",
+        "livre", "logica", "maior", "maximo", "medida", "menor", "minimo",
+        "modelo", "modulo", "modo", "morfismo", "negativo", "nivel", "nucleo",
+        "numero", "objeto", "operacao", "oposta", "ordem", "parte", "ponto",
+        "positivo", "primeiro", "processo", "produto", "propriedade", "propria",
+        "proprio", "prova", "quantidade", "relacao", "restricao", "resultado",
+        "segundo", "sentido", "sequencia", "simples", "sistema", "soma",
+        "subtracao", "tamanho", "teoria", "termo", "terceiro", "texto", "tipo",
+        "todo", "triangulo", "trivial", "ultimo", "universal", "universo",
+        "unitaria", "unitario", "valor", "variavel", "vazio", "esquerda",
+    ];
+    let page_links = pesquisa_collect_def_links(raw);
+    let mut term_sequences: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+    for (idx, entry) in def_index.entries.iter().enumerate() {
+        let toks = pesquisa_tokens(&entry.term);
+        if toks.is_empty() || toks.iter().all(|t| t.len() <= 1) {
+            continue;
+        }
+        if toks.len() == 1 && GENERIC_SINGLE.contains(&toks[0].as_str()) {
+            continue;
+        }
+        term_sequences.entry(toks).or_default().push(idx);
+    }
+    if term_sequences.is_empty() {
+        return out;
+    }
+    let max_ngram = term_sequences.keys().map(|k| k.len()).max().unwrap_or(1);
+    let mut reported: HashSet<Vec<String>> = HashSet::new();
+    let all_lines = lines(raw);
+    let blocks = pesquisa_block_ranges(raw);
+    let in_block = |idx: usize| blocks.iter().any(|b| idx >= b.start_line && idx <= b.end_line);
+    for (line_idx, line) in all_lines.iter().enumerate() {
+        if in_block(line_idx) {
+            continue;
+        }
+        let t = line.text.trim_start();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("::") || t.starts_with("{{") {
+            continue;
+        }
+        let visible = pesquisa_visible_text(&line.text);
+        let toks = pesquisa_tokens(&visible);
+        if toks.is_empty() {
+            continue;
+        }
+        for start in 0..toks.len() {
+            for n in 1..=max_ngram {
+                if start + n > toks.len() {
+                    break;
+                }
+                let key = toks[start..start + n].to_vec();
+                let Some(ids) = term_sequences.get(&key) else {
+                    continue;
+                };
+                if reported.contains(&key) {
+                    continue;
+                }
+                let linked = ids.iter().any(|&id| {
+                    let entry = &def_index.entries[id];
+                    page_links.iter().any(|l| {
+                        l == &entry.reference
+                            || def_index.resolves_to(l, &entry.reference)
+                            || def_index.resolves_to(&entry.reference, l)
+                    })
+                });
+                if linked {
+                    continue;
+                }
+                let entry = &def_index.entries[ids[0]];
+                reported.insert(key);
+                out.push((
+                    rel.to_string(),
+                    line_idx + 1,
+                    format!(
+                        "unlinked concept '{}' (link it to {})",
+                        entry.term, entry.reference
+                    ),
+                ));
+            }
+        }
+    }
+    let _ = wf;
+    out
+}
+
+fn pesquisa_diagram_issues(
+    raw: &str,
+    rel: &str,
+    expected_ctx: Option<&str>,
+) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    let all = lines(raw);
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for span in find_blocks(raw, "diagram") {
+        let block = &all[span.start_line..=span.end_line];
+        let lno = span.start_line + 1;
+        let ctx = field_match(block, "__context__", true);
+        let id = field_match(block, "__id__", true);
+        let cap = field_match(block, "caption", true);
+        if ctx.is_none() {
+            out.push((rel.to_string(), lno, "diagram missing __context__".to_string()));
+        }
+        if let (Some(c), Some(exp)) = (ctx.as_ref(), expected_ctx) {
+            if !pesquisa_context_matches(&c.value, exp) {
+                out.push((
+                    rel.to_string(),
+                    lno + c.line_idx,
+                    format!(
+                        "diagram __context__ '{}' mismatches page context (expected '{}')",
+                        c.value, exp
+                    ),
+                ));
+            }
+        }
+        if let Some(i) = id.as_ref() {
+            let key = format!("{}:{}", ctx.as_ref().map(|c| c.value.as_str()).unwrap_or(""), i.value);
+            if !seen_ids.insert(key) {
+                out.push((
+                    rel.to_string(),
+                    lno + i.line_idx,
+                    format!("duplicate diagram id '{}' on page", i.value),
+                ));
+            }
+        } else {
+            out.push((rel.to_string(), lno, "diagram missing __id__".to_string()));
+        }
+        if cap.is_none() {
+            out.push((rel.to_string(), lno, "diagram missing caption".to_string()));
+        }
+        let mut node_ids: HashSet<String> = HashSet::new();
+        for line in block {
+            let m = marker_line(line.text);
+            if m.prefix_count == 0 {
+                continue;
+            }
+            if m.rest.starts_with("node:") {
+                match pesquisa_parse_node(m.rest) {
+                    Ok((nid, _, _)) => {
+                        if !node_ids.insert(nid.clone()) {
+                            out.push((
+                                rel.to_string(),
+                                lno,
+                                format!("duplicate diagram node '{}'", nid),
+                            ));
+                        }
+                    }
+                    Err(msg) => out.push((rel.to_string(), lno, msg)),
+                }
+            }
+        }
+        for line in block {
+            let m = marker_line(line.text);
+            if m.prefix_count == 0 {
+                continue;
+            }
+            if m.rest.starts_with("arrow:") || m.rest.starts_with("2-arrow:") {
+                match pesquisa_parse_arrow(m.rest) {
+                    Ok((src, tgt, _)) => {
+                        if !node_ids.contains(&src) || !node_ids.contains(&tgt) {
+                            out.push((
+                                rel.to_string(),
+                                lno,
+                                format!(
+                                    "arrow references unknown node ({} -> {})",
+                                    src, tgt
+                                ),
+                            ));
+                        }
+                    }
+                    Err(msg) => out.push((rel.to_string(), lno, msg)),
+                }
+            }
+        }
+    }
+    out
+}
+
+fn pesquisa_ref_issues(
+    raw: &str,
+    rel: &str,
+    section: Option<&PesquisaSection>,
+    expected_ctx: Option<&str>,
+) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    let all = lines(raw);
+    for span in find_blocks(raw, "ref") {
+        if let Some(sec) = section {
+            if span.start_line < sec.start_line || span.start_line >= sec.end_line {
+                continue;
+            }
+        }
+        let block = &all[span.start_line..=span.end_line];
+        let lno = span.start_line + 1;
+        let ctx = field_match(block, "__context__", true);
+        let title = field_match(block, "ref", true).or_else(|| field_match(block, "title", true));
+        let authors = field_match(block, "authors", true)
+            .or_else(|| field_match(block, "author", true));
+        let date = field_match(block, "date", true).or_else(|| field_match(block, "year", true));
+        let desc = field_match(block, "desc", true).or_else(|| field_match(block, "abstract", true));
+        let links = field_match(block, "links", true);
+        if ctx.is_none() {
+            out.push((rel.to_string(), lno, "block.ref missing __context__".to_string()));
+        }
+        if let (Some(c), Some(exp)) = (ctx.as_ref(), expected_ctx) {
+            if !pesquisa_context_matches(&c.value, exp) {
+                out.push((
+                    rel.to_string(),
+                    lno + c.line_idx,
+                    format!(
+                        "block.ref __context__ '{}' mismatches page context (expected '{}')",
+                        c.value, exp
+                    ),
+                ));
+            }
+        }
+        if title.is_none() {
+            out.push((rel.to_string(), lno, "block.ref missing title (ref:)".to_string()));
+        }
+        if authors.is_none() {
+            out.push((rel.to_string(), lno, "block.ref missing authors".to_string()));
+        }
+        if date.is_none() {
+            out.push((rel.to_string(), lno, "block.ref missing year (date:)".to_string()));
+        } else if let Some(d) = date.as_ref() {
+            let has_year = d.value.chars().collect::<Vec<_>>().windows(4).any(|w| {
+                w.iter().all(|c| c.is_ascii_digit())
+            });
+            if !has_year {
+                out.push((
+                    rel.to_string(),
+                    lno + d.line_idx,
+                    format!("block.ref date '{}' has no four-digit year", d.value),
+                ));
+            }
+        }
+        if desc.is_none() {
+            out.push((rel.to_string(), lno, "block.ref missing abstract (desc:)".to_string()));
+        }
+        match links {
+            None => out.push((rel.to_string(), lno, "block.ref missing links".to_string())),
+            Some(l) => {
+                if !l.value.contains("](") {
+                    out.push((
+                        rel.to_string(),
+                        lno + l.line_idx,
+                        "block.ref links has no [label](url) entry".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn pesquisa_defs_root(
+    content_root: Option<&Path>,
+    defs_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(r) = defs_root {
+        return Some(r.to_path_buf());
+    }
+    let root = content_root?;
+    let rd = fs::read_dir(root).ok()?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() && clean_num_prefix(&entry.file_name().to_string_lossy()) == "defs" {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn pesquisa_pages_issues(
+    wikis: &[PathBuf],
+    is_single_file: bool,
+    check_root: &Path,
+    target: &Path,
+    content_root: Option<&Path>,
+    defs_root: Option<&Path>,
+) -> (
+    Vec<(String, usize, String)>,
+    Vec<(String, usize, String)>,
+    Vec<(String, usize, String)>,
+    Vec<(String, usize, String)>,
+    Vec<(String, usize, String)>,
+) {
+    let resolved_defs_root = pesquisa_defs_root(content_root, defs_root);
+    let def_wikis = resolved_defs_root
+        .as_deref()
+        .map(walk_wikis)
+        .unwrap_or_default();
+    let def_index = build_term_index(&def_wikis);
+    let mut link_issues = Vec::new();
+    let mut section_issues = Vec::new();
+    let mut block_issues = Vec::new();
+    let mut ref_issues = Vec::new();
+    let mut diagram_issues = Vec::new();
+    let required = [
+        ("apresentacao", "apresentação"),
+        ("motivacao", "motivação"),
+        ("intuicao", "intuição"),
+        ("trabalhos", "trabalhos"),
+    ];
+    for wf in wikis {
+        if is_skipped_doc(wf, is_single_file) {
+            continue;
+        }
+        let rel = display_path(wf, check_root, target, is_single_file);
+        let raw = read_text(wf);
+        let ls = lines(&raw);
+        let sections = pesquisa_sections(&ls);
+        let mut last_pos: Option<(String, usize)> = None;
+        for (name, label) in required {
+            match pesquisa_section(&sections, name) {
+                None => section_issues.push((
+                    rel.clone(),
+                    1,
+                    format!("missing required section '# {}'", label),
+                )),
+                Some(sec) => {
+                    if let Some((prev_name, prev_heading)) = last_pos.as_ref() {
+                        if sec.heading_line < *prev_heading {
+                            section_issues.push((
+                                rel.clone(),
+                                sec.heading_line + 1,
+                                format!(
+                                    "section '# {}' should appear after '# {}'",
+                                    label, prev_name
+                                ),
+                            ));
+                        }
+                    }
+                    last_pos = Some((label.to_string(), sec.heading_line));
+                }
+            }
+        }
+        let expected_ctx = pesquisa_expected_context(wf, content_root);
+        if expected_ctx.is_none() && !is_single_file && content_root.is_some() {
+            continue;
+        }
+        let pres = pesquisa_section(&sections, "apresentacao");
+        let research_blocks = find_blocks(&raw, "research");
+        let research_in_pres: Vec<BlockSpan> = research_blocks
+            .iter()
+            .filter(|b| {
+                pres.map(|sec| b.start_line >= sec.start_line && b.start_line < sec.end_line)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if research_in_pres.is_empty() {
+            block_issues.push((
+                rel.clone(),
+                pres.map(|s| s.heading_line + 1).unwrap_or(1),
+                "missing {{ block.research }} inside '# apresentação'".to_string(),
+            ));
+        }
+        for span in &research_in_pres {
+            let block = &ls[span.start_line..=span.end_line];
+            let lno = span.start_line + 1;
+            let ctx = field_match(block, "__context__", true);
+            let title = field_match(block, "title", true);
+            let desc = field_match(block, "desc", true);
+            if ctx.is_none() {
+                block_issues.push((rel.clone(), lno, "block.research missing __context__".to_string()));
+            }
+            if let (Some(c), Some(exp)) = (ctx.as_ref(), expected_ctx.as_deref()) {
+                if !pesquisa_context_matches(&c.value, exp) {
+                    block_issues.push((
+                        rel.clone(),
+                        lno + c.line_idx,
+                        format!(
+                            "block.research __context__ '{}' mismatches page context (expected '{}')",
+                            c.value, exp
+                        ),
+                    ));
+                }
+            }
+            if title.is_none() {
+                block_issues.push((rel.clone(), lno, "block.research missing title".to_string()));
+            }
+            if desc.is_none() {
+                block_issues.push((rel.clone(), lno, "block.research missing desc".to_string()));
+            }
+            let has_papers_field = block.iter().any(|line| {
+                let m = marker_line(line.text);
+                m.prefix_count >= 1 && m.rest.trim_start().starts_with("papers:")
+            });
+            if has_papers_field {
+                block_issues.push((
+                    rel.clone(),
+                    lno,
+                    "block.research should not contain a papers: field (use # trabalhos with block.ref)".to_string(),
+                ));
+            }
+        }
+        let works = pesquisa_section(&sections, "trabalhos");
+        ref_issues.extend(pesquisa_ref_issues(
+            &raw,
+            &rel,
+            works,
+            expected_ctx.as_deref(),
+        ));
+        diagram_issues.extend(pesquisa_diagram_issues(
+            &raw,
+            &rel,
+            expected_ctx.as_deref(),
+        ));
+        link_issues.extend(pesquisa_missing_link_issues(
+            wf,
+            &raw,
+            &def_index,
+            &rel,
+        ));
+    }
+    (link_issues, section_issues, block_issues, ref_issues, diagram_issues)
 }
 
 pub fn run(mode: &str, target: &Path, max_len: usize, offline: bool) -> i32 {
@@ -3885,6 +4756,44 @@ pub fn run(mode: &str, target: &Path, max_len: usize, offline: bool) -> i32 {
         }
     }
 
+    let mut pesquisa_issue_total = 0usize;
+    if mode == "pesquisa" || mode == "all" {
+        let (link_issues, section_issues, block_issues, ref_issues, p_diagram_issues) =
+            pesquisa_pages_issues(
+                &wikis,
+                is_single_file,
+                &check_root,
+                &target,
+                content_root.as_deref(),
+                defs_root.as_deref(),
+            );
+        println!("Missing links: {}", link_issues.len());
+        for (rel, lno, msg) in &link_issues {
+            println!("  [pesquisa-link] {}:{} -> {}", rel, lno, msg);
+        }
+        println!("Section issues: {}", section_issues.len());
+        for (rel, lno, msg) in &section_issues {
+            println!("  [pesquisa-section] {}:{} -> {}", rel, lno, msg);
+        }
+        println!("Research block issues: {}", block_issues.len());
+        for (rel, lno, msg) in &block_issues {
+            println!("  [pesquisa-block] {}:{} -> {}", rel, lno, msg);
+        }
+        println!("Work reference issues: {}", ref_issues.len());
+        for (rel, lno, msg) in &ref_issues {
+            println!("  [pesquisa-ref] {}:{} -> {}", rel, lno, msg);
+        }
+        println!("Pesquisa diagram issues: {}", p_diagram_issues.len());
+        for (rel, lno, msg) in &p_diagram_issues {
+            println!("  [pesquisa-diagram] {}:{} -> {}", rel, lno, msg);
+        }
+        pesquisa_issue_total = link_issues.len()
+            + section_issues.len()
+            + block_issues.len()
+            + ref_issues.len()
+            + p_diagram_issues.len();
+    }
+
     let issues = !broken_refs.is_empty()
         || !index_issues.is_empty()
         || !syntax_issues.is_empty()
@@ -3894,7 +4803,8 @@ pub fn run(mode: &str, target: &Path, max_len: usize, offline: bool) -> i32 {
         || !idea_link_issues.is_empty()
         || !long_inline_exprs.is_empty()
         || !diagram_issues.is_empty()
-        || !diagram_candidates.is_empty();
+        || !diagram_candidates.is_empty()
+        || pesquisa_issue_total > 0;
     if issues {
         1
     } else {

@@ -152,15 +152,15 @@ __content__() {
     _lemma_check() {
         local mode="$1"
         shift 2>/dev/null || {
-            echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|doi|urls|all> [path] [--max <number>] [--offline]"
+            echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|pesquisa|doi|urls|all> [path] [--max <number>] [--offline]"
             return 1
         }
 
         case "$mode" in
-            links|code|diagram|index|syntax|skill|terms|idea|doi|urls|url|all) ;;
+            links|code|diagram|index|syntax|skill|terms|idea|pesquisa|doi|urls|url|all) ;;
             *)
-                echo "Error: Unknown check subcommand '$mode'. Expected: links, code, diagram, index, syntax, skill, terms, idea, doi, urls, or all."
-                echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|doi|urls|all> [path] [--max <number>] [--offline]"
+                echo "Error: Unknown check subcommand '$mode'. Expected: links, code, diagram, index, syntax, skill, terms, idea, pesquisa, doi, urls, or all."
+                echo "Usage: lemma site check <links|code|diagram|index|syntax|skill|terms|idea|pesquisa|doi|urls|all> [path] [--max <number>] [--offline]"
                 return 1
                 ;;
         esac

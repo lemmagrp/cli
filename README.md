@@ -56,7 +56,7 @@ To handle the website you should use commands `lemma site <command>`.
 | `lemma site serve` | Serve the built site |
 | `lemma site serve -w` / `--watch` | Watch content and rebuild automatically |
 | `lemma site deploy [-j\|--jobs <n>]` | Upload `dist/` to object storage (incremental, deletes removed files) |
-| `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, skill compliance, DOIs, or external URLs |
+| `lemma site check <mode> [path]` | Check links, code, diagrams, indices, syntax, skill compliance, research pages, DOIs, or external URLs |
 | `lemma site fix <mode> [path]` | Fix links, code, diagrams, indices, or syntax |
 | `lemma site move <+N\|-N> [-f\|--from <n>] [-t\|--to <n>]` | Shift numbered wiki filenames up (`+N`) or down (`-N`) |
 
